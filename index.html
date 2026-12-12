@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SRKNotes</title>
+    <script>
+      (function () {
+        if (!window.__srkBridge) return;
+
+        // 1. If launched by double-clicking a .srknotes file, load it before React starts
+        let initialOpenedPath = null;
+        try {
+          const initial = window.__srkBridge.getInitialFile();
+          if (initial && initial.content) {
+            localStorage.setItem('teaching_whiteboard_v3_state', initial.content);
+            initialOpenedPath = initial.filePath;
+          }
+        } catch (err) {
+          console.error('Failed to load initial .srknotes file:', err);
+        }
+
+        // Helper to build a file handle compatible with WhiteboardApp.jsx
+        function createSrkHandle(filePath) {
+          const parts = filePath.split(/[\\/]/);
+          const fileName = parts[parts.length - 1] || 'Untitled.srknotes';
+          return {
+            name: fileName,
+            async getFile() {
+              const content = await window.__srkBridge.readFile(filePath);
+              return {
+                name: fileName,
+                async text() {
+                  return content;
+                },
+              };
+            },
+            async createWritable() {
+              let buffer = '';
+              return {
+                async write(data) {
+                  buffer = typeof data === 'string' ? data : String(data);
+                },
+                async close() {
+                  await window.__srkBridge.writeFile(filePath, buffer);
+                },
+              };
+            },
+          };
+        }
+
+        // 2. Connect Save (Ctrl+S) to native Windows .srknotes save & overwrite
+        window.showSaveFilePicker = async function () {
+          if (initialOpenedPath) {
+            const p = initialOpenedPath;
+            initialOpenedPath = null;
+            return createSrkHandle(p);
+          }
+          const chosenPath = await window.__srkBridge.showSaveDialog();
+          if (!chosenPath) {
+            const abortErr = new Error('User cancelled save');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+          return createSrkHandle(chosenPath);
+        };
+
+        // 3. Connect Open (Ctrl+O) to native Windows .srknotes file picker
+        window.showOpenFilePicker = async function () {
+          const chosenPath = await window.__srkBridge.showOpenDialog();
+          if (!chosenPath) {
+            const abortErr = new Error('User cancelled open');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+          initialOpenedPath = null;
+          return [createSrkHandle(chosenPath)];
+        };
+
+        // 4. If user double-clicks another .srknotes file while SRKNotes is already open
+        window.__srkBridge.onOpenFile((data) => {
+          if (data && data.content) {
+            localStorage.setItem('teaching_whiteboard_v3_state', data.content);
+            window.location.reload();
+          }
+        });
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
