@@ -12,6 +12,7 @@ import React, {
 // ============================================================================
 
 const STORAGE_KEY = 'teaching_whiteboard_v3_state';
+const RECENT_FILES_KEY = 'teaching_whiteboard_recent_files_v1';
 const DOCK_POSITIONS = ['top', 'bottom', 'right', 'left'];
 const THEME_ORDER = ['dark-1', 'dark-2', 'light-1', 'light-2'];
 
@@ -102,6 +103,114 @@ function getAdaptiveColor(colorId, themeId) {
 
 function makeId() {
   return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function loadRecentFilesList() {
+  try {
+    const raw = localStorage.getItem(RECENT_FILES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, 8) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentFilesList(list) {
+  const trimmed = list.slice(0, 8);
+  for (let count = trimmed.length; count >= 1; count--) {
+    try {
+      localStorage.setItem(RECENT_FILES_KEY, JSON.stringify(trimmed.slice(0, count)));
+      return trimmed.slice(0, count);
+    } catch {
+      // If quota exceeded, drop oldest item and retry
+    }
+  }
+  return [];
+}
+
+function RecentBoardPreview({ entry }) {
+  const themeId = entry.theme && CANVAS_THEMES[entry.theme] ? entry.theme : 'dark-1';
+  const themeObj = CANVAS_THEMES[themeId];
+  const strokes = Array.isArray(entry.strokes) ? entry.strokes : [];
+  const bounds = getCombinedBounds(strokes);
+
+  if (!bounds || strokes.length === 0) {
+    return (
+      <div
+        className="w-full h-full flex items-center justify-center opacity-30 text-[10px]"
+        style={{ backgroundColor: themeObj.bg }}
+      />
+    );
+  }
+
+  const pad = 24;
+  const vbX = bounds.minX - pad;
+  const vbY = bounds.minY - pad;
+  const vbW = Math.max(40, bounds.maxX - bounds.minX + pad * 2);
+  const vbH = Math.max(40, bounds.maxY - bounds.minY + pad * 2);
+
+  return (
+    <svg
+      viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`}
+      preserveAspectRatio="xMidYMid meet"
+      className="w-full h-full block"
+      style={{ backgroundColor: themeObj.bg }}
+    >
+      {strokes.slice(0, 60).map((s) => {
+        if (s.type === 'image') {
+          return (
+            <rect
+              key={s.id}
+              x={s.x}
+              y={s.y}
+              width={s.w}
+              height={s.h}
+              fill="rgba(148,163,184,0.28)"
+              stroke="rgba(148,163,184,0.55)"
+              strokeWidth={Math.max(2, vbW * 0.008)}
+            />
+          );
+        }
+        if (s.type === 'text') {
+          return (
+            <text
+              key={s.id}
+              x={s.x}
+              y={s.y + (s.fontSize || 24)}
+              fill={getAdaptiveColor(s.colorId, themeId)}
+              fontSize={s.fontSize || 24}
+              fontFamily={TEXT_FONT_FAMILY}
+            >
+              {(s.text || '').split('\n')[0]}
+            </text>
+          );
+        }
+        const pts = s.points || [];
+        if (pts.length < 2) return null;
+        const d = pts
+          .filter((_, idx) => idx === 0 || idx === pts.length - 1 || idx % 2 === 0)
+          .map((p, idx) => `${idx === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`)
+          .join(' ');
+        const col = getAdaptiveColor(s.colorId, themeId);
+        return (
+          <path
+            key={s.id}
+            d={s.closed ? `${d} Z` : d}
+            fill="none"
+            stroke={col}
+            strokeOpacity={s.type === 'highlighter' ? 0.35 : 0.95}
+            strokeWidth={Math.max(
+              vbW * 0.01,
+              (s.size || 6) * (s.type === 'highlighter' ? 2.6 : 1.1)
+            )}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        );
+      })}
+    </svg>
+  );
 }
 
 const TEXT_FONT_FAMILY = 'Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
@@ -443,6 +552,96 @@ function samplePolyline(vertices, stepsPerSegment = 18) {
   const last = vertices[vertices.length - 1];
   out.push({ x: last.x, y: last.y, p: 0.56 });
   return out;
+}
+
+function buildShapePoints(shapeMode, start, end, shiftKey = false) {
+  let dx = end.x - start.x;
+  let dy = end.y - start.y;
+
+  if (shapeMode === 'rect') {
+    if (shiftKey) {
+      const side = Math.max(Math.abs(dx), Math.abs(dy));
+      dx = (dx < 0 ? -1 : 1) * side;
+      dy = (dy < 0 ? -1 : 1) * side;
+    }
+    const x1 = Math.min(start.x, start.x + dx);
+    const x2 = Math.max(start.x, start.x + dx);
+    const y1 = Math.min(start.y, start.y + dy);
+    const y2 = Math.max(start.y, start.y + dy);
+    return samplePolyline(
+      [
+        { x: x1, y: y1 },
+        { x: x2, y: y1 },
+        { x: x2, y: y2 },
+        { x: x1, y: y2 },
+        { x: x1, y: y1 },
+      ],
+      18
+    );
+  }
+
+  if (shapeMode === 'circle') {
+    if (shiftKey) {
+      const side = Math.max(Math.abs(dx), Math.abs(dy));
+      dx = (dx < 0 ? -1 : 1) * side;
+      dy = (dy < 0 ? -1 : 1) * side;
+    }
+    const cx = start.x + dx * 0.5;
+    const cy = start.y + dy * 0.5;
+    const rx = Math.max(1, Math.abs(dx) * 0.5);
+    const ry = Math.max(1, Math.abs(dy) * 0.5);
+    const pts = [];
+    const steps = 72;
+    for (let i = 0; i < steps; i++) {
+      const a = (i / steps) * Math.PI * 2;
+      pts.push({
+        x: cx + Math.cos(a) * rx,
+        y: cy + Math.sin(a) * ry,
+        p: 0.56,
+      });
+    }
+    return pts;
+  }
+
+  if (shapeMode === 'arrow') {
+    let tx = end.x;
+    let ty = end.y;
+    const rawLen = Math.hypot(tx - start.x, ty - start.y);
+    if (rawLen < 2) {
+      return [
+        { x: start.x, y: start.y, p: 0.56 },
+        { x: tx, y: ty, p: 0.56 },
+      ];
+    }
+    if (shiftKey) {
+      const snap = Math.PI / 12; // 15 deg increments
+      const angle = Math.round(Math.atan2(ty - start.y, tx - start.x) / snap) * snap;
+      tx = start.x + Math.cos(angle) * rawLen;
+      ty = start.y + Math.sin(angle) * rawLen;
+    }
+    const finalLen = Math.hypot(tx - start.x, ty - start.y) || 1;
+    const ux = (tx - start.x) / finalLen;
+    const uy = (ty - start.y) / finalLen;
+    const px = -uy;
+    const py = ux;
+    const headLen = Math.max(14, Math.min(44, finalLen * 0.18));
+    const wingSpread = headLen * 0.52;
+    const tipPt = { x: tx, y: ty };
+    const wing1 = {
+      x: tx - ux * headLen + px * wingSpread,
+      y: ty - uy * headLen + py * wingSpread,
+    };
+    const wing2 = {
+      x: tx - ux * headLen - px * wingSpread,
+      y: ty - uy * headLen - py * wingSpread,
+    };
+    return samplePolyline([start, tipPt, wing1, tipPt, wing2], 18);
+  }
+
+  return [
+    { x: start.x, y: start.y, p: 0.56 },
+    { x: end.x, y: end.y, p: 0.56 },
+  ];
 }
 
 function rdpSimplify(points, epsilon) {
@@ -1210,8 +1409,8 @@ function MacDock({ children, isDark, uiDropShadow, position = 'top' }) {
       const compact = isVertical ? vh < 340 : vw < 920;
       setIsTouchOrCompact(coarse || compact);
       if (isVertical) {
-        // 19 icon rows + 6 dividers: ensure full 2-column sidebar always fits vertically
-        const targetHeight = 540;
+        // 20 icon rows + 6 dividers: ensure full 2-column sidebar always fits vertically
+        const targetHeight = 565;
         const fit = Math.max(0.62, Math.min(1, (vh - 20) / targetHeight));
         setVerticalFitScale(fit);
       } else {
@@ -1722,9 +1921,14 @@ const Icons = {
   ),
   importMedia: (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
-      <path d="M12 3v12" />
-      <path d="M8 11l4 4 4-4" />
-      <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+      <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+    </svg>
+  ),
+  newFile: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+      <path d="M14 2v6h6" />
+      <path d="M12 11v6M9 14h6" />
     </svg>
   ),
   open: (
@@ -1785,9 +1989,20 @@ export default function App() {
   const [canRedo, setCanRedo] = useState(false);
   const [isSpacePressed, setIsSpacePressed] = useState(false);
   const [toast, setToast] = useState(null);
+  const [showStartModal, setShowStartModal] = useState(true);
+  const [showNewBoardPrompt, setShowNewBoardPrompt] = useState(false);
+  const [recentFiles, setRecentFiles] = useState([]);
   const [editingText, setEditingText] = useState(null); // { id, text, x, y, fontSize, colorId, isNew, openedAt }
   const editingTextRef = useRef(null);
   const textAreaRef = useRef(null);
+  const currentBoardIdRef = useRef(makeId());
+  const currentBoardNameRef = useRef('Untitled Board');
+  const showStartModalRef = useRef(true);
+  const showNewBoardPromptRef = useRef(false);
+  const isDirtyRef = useRef(false);
+  const isAutoSavingRef = useRef(false);
+  const shapeOriginRef = useRef(null);
+  const prevToolBeforeOneShotRef = useRef('draw');
 
   const activeColorKey =
     tool === 'highlighter'
@@ -1812,6 +2027,7 @@ export default function App() {
   const eraserTrailRef = useRef([]);
   const erasedThisDragRef = useRef(false);
   const preEraseSnapshotRef = useRef(null);
+  const ctrlTempEraserRef = useRef(false);
 
   // Laser Refs
   const laserStrokesRef = useRef([]); // { id, colorId, points: [{x,y}], createdAt }
@@ -1851,6 +2067,8 @@ export default function App() {
 
   useEffect(() => {
     editingTextRef.current = editingText;
+    showStartModalRef.current = showStartModal;
+    showNewBoardPromptRef.current = showNewBoardPrompt;
     stateRef.current = {
       theme,
       tool,
@@ -1879,7 +2097,24 @@ export default function App() {
     isSpacePressed,
     focusMode,
     editingText,
+    showStartModal,
+    showNewBoardPrompt,
   ]);
+
+  // Set rectangular app icon (favicon)
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 44"><rect x="2" y="2" width="60" height="40" rx="4" fill="#161616" stroke="#38BDF8" stroke-width="4"/><path d="M14 28 L26 16 L36 25 L50 13" fill="none" stroke="#ffc034" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    const href = `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+    let link = document.querySelector("link[rel~='icon']");
+    if (!link) {
+      link = document.createElement('link');
+      link.rel = 'icon';
+      document.head.appendChild(link);
+    }
+    link.type = 'image/svg+xml';
+    link.href = href;
+  }, []);
 
   const showToast = useCallback((msg) => {
     setToast(msg);
@@ -1904,10 +2139,35 @@ export default function App() {
     imageCacheRef.current.set(item.id, img);
   }, []);
 
+  const upsertRecentBoard = useCallback((overrideName) => {
+    if (overrideName) {
+      currentBoardNameRef.current = overrideName;
+    }
+    const strokes = strokesRef.current;
+    if (!overrideName && strokes.length === 0) return;
+
+    const entry = {
+      id: currentBoardIdRef.current,
+      name: currentBoardNameRef.current || 'Untitled Board',
+      updatedAt: Date.now(),
+      theme: stateRef.current.theme,
+      gridMode: stateRef.current.gridMode,
+      dockPosition: stateRef.current.dockPosition,
+      camera: { ...cameraRef.current },
+      strokes,
+    };
+
+    const existing = loadRecentFilesList().filter((item) => item.id !== entry.id);
+    const saved = saveRecentFilesList([entry, ...existing]);
+    setRecentFiles(saved);
+  }, []);
+
   const saveToStorage = useCallback(() => {
     try {
       const payload = {
         version: 3,
+        id: currentBoardIdRef.current,
+        name: currentBoardNameRef.current,
         theme: stateRef.current.theme,
         gridMode: stateRef.current.gridMode,
         dockPosition: stateRef.current.dockPosition,
@@ -1918,7 +2178,10 @@ export default function App() {
     } catch {
       // Ignore storage quota errors (e.g. very large embedded images)
     }
-  }, []);
+    if (!showStartModalRef.current && strokesRef.current.length > 0) {
+      upsertRecentBoard();
+    }
+  }, [upsertRecentBoard]);
 
   const commitStrokes = useCallback(
     (nextStrokes) => {
@@ -1926,6 +2189,7 @@ export default function App() {
       if (historyRef.current.past.length > 100) historyRef.current.past.shift();
       historyRef.current.future = [];
       strokesRef.current = nextStrokes;
+      isDirtyRef.current = true;
       needsRenderRef.current = true;
       syncFlags();
       saveToStorage();
@@ -1933,8 +2197,9 @@ export default function App() {
     [syncFlags, saveToStorage]
   );
 
-  // Load persisted state on mount
+  // Load persisted state & recent files on mount
   useEffect(() => {
+    let list = loadRecentFilesList();
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
@@ -1948,23 +2213,103 @@ export default function App() {
         if (DOCK_POSITIONS.includes(parsed.dockPosition)) {
           setDockPosition(parsed.dockPosition);
         }
-        if (parsed.camera && typeof parsed.camera.zoom === 'number') {
-          cameraRef.current = parsed.camera;
-        }
-        if (Array.isArray(parsed.strokes)) {
-          strokesRef.current = parsed.strokes.map((s) => {
-            const item = { ...s, bounds: computeBounds(s) };
-            ensureImageLoaded(item);
-            return item;
-          });
+        if (Array.isArray(parsed.strokes) && parsed.strokes.length > 0) {
+          const seededId = parsed.id || 'last_session_board';
+          if (!list.some((item) => item.id === seededId)) {
+            const seeded = {
+              id: seededId,
+              name: parsed.name || 'Last Session',
+              updatedAt: Date.now(),
+              theme: parsed.theme || 'dark-1',
+              gridMode: parsed.gridMode || 'dots',
+              dockPosition: parsed.dockPosition || 'top',
+              camera: parsed.camera || { x: 0, y: 0, zoom: 1 },
+              strokes: parsed.strokes,
+            };
+            list = saveRecentFilesList([seeded, ...list]);
+          }
         }
       }
     } catch {
       // Fallback to clean canvas
     }
+    setRecentFiles(list);
     syncFlags();
     needsRenderRef.current = true;
-  }, [ensureImageLoaded, syncFlags]);
+  }, [syncFlags]);
+
+  const handleCreateNewBoard = useCallback(() => {
+    if (!showStartModalRef.current && strokesRef.current.length > 0) {
+      upsertRecentBoard();
+    }
+    currentBoardIdRef.current = makeId();
+    currentBoardNameRef.current = `Board ${new Date().toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+    })}`;
+    fileHandleRef.current = null;
+    strokesRef.current = [];
+    historyRef.current = { past: [], future: [] };
+    selectedIdsRef.current.clear();
+    pivotRef.current = null;
+    isDirtyRef.current = false;
+    cameraRef.current = { x: 0, y: 0, zoom: 1 };
+    const wasOnBoard = !showStartModalRef.current;
+    setShowStartModal(false);
+    setShowNewBoardPrompt(false);
+    syncFlags();
+    needsRenderRef.current = true;
+    if (wasOnBoard) {
+      showToast('New Board');
+    }
+  }, [showToast, syncFlags, upsertRecentBoard]);
+
+  const handleRequestNewBoard = useCallback(() => {
+    if (strokesRef.current.length > 0) {
+      setShowNewBoardPrompt(true);
+    } else {
+      handleCreateNewBoard();
+    }
+  }, [handleCreateNewBoard]);
+
+  const handleOpenRecentBoard = useCallback(
+    (entry) => {
+      if (!entry) return;
+      currentBoardIdRef.current = entry.id || makeId();
+      currentBoardNameRef.current = entry.name || 'Untitled Board';
+      fileHandleRef.current = null;
+      if (entry.theme && CANVAS_THEMES[entry.theme]) {
+        setTheme(entry.theme);
+      }
+      if (['none', 'dots', 'lines'].includes(entry.gridMode)) {
+        setGridMode(entry.gridMode);
+      }
+      if (DOCK_POSITIONS.includes(entry.dockPosition)) {
+        setDockPosition(entry.dockPosition);
+      }
+      cameraRef.current =
+        entry.camera && typeof entry.camera.zoom === 'number'
+          ? { ...entry.camera }
+          : { x: 0, y: 0, zoom: 1 };
+      const loaded = Array.isArray(entry.strokes)
+        ? entry.strokes.map((s) => {
+            const item = { ...s, bounds: computeBounds(s) };
+            ensureImageLoaded(item);
+            return item;
+          })
+        : [];
+      strokesRef.current = loaded;
+      historyRef.current = { past: [], future: [] };
+      selectedIdsRef.current.clear();
+      pivotRef.current = null;
+      isDirtyRef.current = false;
+      setShowStartModal(false);
+      syncFlags();
+      needsRenderRef.current = true;
+      showToast(`Opened: ${currentBoardNameRef.current}`);
+    },
+    [ensureImageLoaded, showToast, syncFlags]
+  );
 
   useEffect(() => {
     saveToStorage();
@@ -2140,6 +2485,7 @@ export default function App() {
     strokesRef.current.forEach(ensureImageLoaded);
     selectedIdsRef.current.clear();
     pivotRef.current = null;
+    isDirtyRef.current = true;
     needsRenderRef.current = true;
     syncFlags();
     saveToStorage();
@@ -2153,6 +2499,7 @@ export default function App() {
     strokesRef.current.forEach(ensureImageLoaded);
     selectedIdsRef.current.clear();
     pivotRef.current = null;
+    isDirtyRef.current = true;
     needsRenderRef.current = true;
     syncFlags();
     saveToStorage();
@@ -2410,11 +2757,13 @@ export default function App() {
         const writable = await fileHandleRef.current.createWritable();
         await writable.write(json);
         await writable.close();
+        isDirtyRef.current = false;
+        upsertRecentBoard(fileHandleRef.current.name);
         showToast(`Saved: ${fileHandleRef.current.name}`);
-        return;
+        return true;
       }
     } catch (err) {
-      if (err?.name === 'AbortError') return;
+      if (err?.name === 'AbortError') return false;
       fileHandleRef.current = null;
     }
 
@@ -2426,8 +2775,53 @@ export default function App() {
     a.download = 'lecture.board.json';
     a.click();
     URL.revokeObjectURL(url);
+    isDirtyRef.current = false;
+    upsertRecentBoard(currentBoardNameRef.current || 'lecture.board.json');
     showToast('Board Downloaded');
-  }, [buildBoardJson, showToast]);
+    return true;
+  }, [buildBoardJson, showToast, upsertRecentBoard]);
+
+  // Silent 5-second background autosave once a file handle exists (non-blocking & crash-safe)
+  useEffect(() => {
+    const intervalId = setInterval(async () => {
+      if (
+        !fileHandleRef.current ||
+        !isDirtyRef.current ||
+        isAutoSavingRef.current ||
+        activeStrokeRef.current ||
+        activeLaserRef.current ||
+        transformStateRef.current
+      ) {
+        return;
+      }
+      isAutoSavingRef.current = true;
+      try {
+        const json = buildBoardJson();
+        const writable = await fileHandleRef.current.createWritable();
+        await writable.write(json);
+        await writable.close();
+        isDirtyRef.current = false;
+        upsertRecentBoard(fileHandleRef.current.name);
+      } catch {
+        // Silently ignore transient write/permission errors to prevent any crash or interruption
+      } finally {
+        isAutoSavingRef.current = false;
+      }
+    }, 5000);
+    return () => clearInterval(intervalId);
+  }, [buildBoardJson, upsertRecentBoard]);
+
+  // Prompt confirmation before closing the app/window when there are unsaved changes
+  useEffect(() => {
+    const onBeforeUnload = (e) => {
+      if (isDirtyRef.current && strokesRef.current.length > 0) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
 
   const handleOpenBoardClick = useCallback(async () => {
     try {
@@ -2458,7 +2852,12 @@ export default function App() {
           });
           selectedIdsRef.current.clear();
           pivotRef.current = null;
+          currentBoardIdRef.current = makeId();
+          currentBoardNameRef.current = handle.name;
+          setShowStartModal(false);
           commitStrokes(loaded);
+          isDirtyRef.current = false;
+          upsertRecentBoard(handle.name);
           showToast(`Opened: ${handle.name}`);
         }
         return;
@@ -2467,7 +2866,7 @@ export default function App() {
       if (err?.name === 'AbortError') return;
     }
     fileInputRef.current?.click();
-  }, [commitStrokes, ensureImageLoaded, showToast]);
+  }, [commitStrokes, ensureImageLoaded, showToast, upsertRecentBoard]);
 
   const handleFallbackOpenFile = useCallback(
     (e) => {
@@ -2492,7 +2891,12 @@ export default function App() {
             });
             selectedIdsRef.current.clear();
             pivotRef.current = null;
+            currentBoardIdRef.current = makeId();
+            currentBoardNameRef.current = file.name;
+            setShowStartModal(false);
             commitStrokes(loaded);
+            isDirtyRef.current = false;
+            upsertRecentBoard(file.name);
             showToast(`Opened: ${file.name}`);
           }
         } catch {
@@ -2501,7 +2905,7 @@ export default function App() {
       };
       reader.readAsText(file);
     },
-    [commitStrokes, ensureImageLoaded, showToast]
+    [commitStrokes, ensureImageLoaded, showToast, upsertRecentBoard]
   );
 
   const renderExportCanvas = useCallback((format = 'png') => {
@@ -2906,9 +3310,9 @@ export default function App() {
                 ctx.stroke();
               }
             } else {
-              // Longer, thicker crisp Pen hover trail
+              // Longer, thicker crisp Pen hover trail (30% opacity)
               ctx.strokeStyle = trailHex;
-              ctx.globalAlpha = ease * 0.6;
+              ctx.globalAlpha = ease * 0.18;
               ctx.lineWidth = Math.max(
                 1.2,
                 ease *
@@ -2950,9 +3354,9 @@ export default function App() {
               ctx.arc(tip.x, tip.y, 1.8 * tipLife, 0, Math.PI * 2);
               ctx.fill();
             } else {
-              // Crisp Pen nib dot
+              // Crisp Pen nib dot (30% opacity)
               ctx.fillStyle = trailHex;
-              ctx.globalAlpha = tipLife * 0.9;
+              ctx.globalAlpha = tipLife * 0.27;
               ctx.beginPath();
               ctx.arc(
                 tip.x,
@@ -3303,6 +3707,30 @@ export default function App() {
         return;
       }
 
+      // SHORTCUT SHAPE TOOLS: RECTANGLE (R - 1x), CIRCLE (C - 1x), ARROW LINE (A - persistent)
+      if (curTool === 'rect' || curTool === 'circle' || curTool === 'arrow') {
+        selectedIdsRef.current.clear();
+        pivotRef.current = null;
+        shapeOriginRef.current = { x: worldPt.x, y: worldPt.y };
+        const isClosedShape = curTool === 'rect' || curTool === 'circle';
+        const newShape = {
+          id: makeId(),
+          type: 'draw',
+          shapeMode: curTool,
+          colorId: stateRef.current.toolColors.draw,
+          size: stateRef.current.strokeSize,
+          dash: stateRef.current.dashStyle,
+          fill: isClosedShape ? stateRef.current.fillMode : 'none',
+          closed: isClosedShape,
+          snapped: true,
+          points: buildShapePoints(curTool, worldPt, worldPt, e.shiftKey),
+        };
+        newShape.bounds = computeBounds(newShape);
+        activeStrokeRef.current = newShape;
+        needsRenderRef.current = true;
+        return;
+      }
+
       // DRAW OR HIGHLIGHTER
       if (curTool === 'draw' || curTool === 'highlighter') {
         selectedIdsRef.current.clear();
@@ -3571,6 +3999,17 @@ export default function App() {
       // Active Draw / Highlighter Stroke
       if (activeStrokeRef.current) {
         const cur = activeStrokeRef.current;
+        if (cur.shapeMode && shapeOriginRef.current) {
+          cur.points = buildShapePoints(
+            cur.shapeMode,
+            shapeOriginRef.current,
+            worldPt,
+            e.shiftKey
+          );
+          cur.bounds = computeBounds(cur);
+          needsRenderRef.current = true;
+          return;
+        }
         if (cur.snapped) return; // Keep snapped shape locked until pointer release
         const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
         const pts = cur.points;
@@ -3637,6 +4076,7 @@ export default function App() {
         ) {
           historyRef.current.past.push(dragOriginalStrokesRef.current);
           historyRef.current.future = [];
+          isDirtyRef.current = true;
           syncFlags();
           saveToStorage();
         }
@@ -3657,6 +4097,7 @@ export default function App() {
         ) {
           historyRef.current.past.push(dragOriginalStrokesRef.current);
           historyRef.current.future = [];
+          isDirtyRef.current = true;
           syncFlags();
           saveToStorage();
         }
@@ -3677,6 +4118,7 @@ export default function App() {
         if (erasedThisDragRef.current) {
           historyRef.current.past.push(preEraseSnapshotRef.current);
           historyRef.current.future = [];
+          isDirtyRef.current = true;
           syncFlags();
           saveToStorage();
         }
@@ -3694,12 +4136,30 @@ export default function App() {
         return;
       }
 
-      // Finish Draw / Highlighter Stroke
+      // Finish Draw / Highlighter / Shape Stroke
       if (activeStrokeRef.current) {
         const finished = activeStrokeRef.current;
-        finished.bounds = computeBounds(finished);
+        const finishedShapeMode = finished.shapeMode;
+        shapeOriginRef.current = null;
         activeStrokeRef.current = null;
-        commitStrokes([...strokesRef.current, finished]);
+
+        if (finishedShapeMode) {
+          const b = computeBounds(finished);
+          const diag = Math.hypot(b.maxX - b.minX, b.maxY - b.minY);
+          if (diag > 6) {
+            finished.bounds = b;
+            commitStrokes([...strokesRef.current, finished]);
+          } else {
+            needsRenderRef.current = true;
+          }
+          // Rectangle (R) and Circle (C) are one-time only; Arrow (A) stays active
+          if (finishedShapeMode === 'rect' || finishedShapeMode === 'circle') {
+            setTool(prevToolBeforeOneShotRef.current || 'draw');
+          }
+        } else {
+          finished.bounds = computeBounds(finished);
+          commitStrokes([...strokesRef.current, finished]);
+        }
       }
     },
     [clearHoldTimer, commitStrokes, saveToStorage, syncFlags]
@@ -3764,8 +4224,61 @@ export default function App() {
         return;
       }
 
+      if (showStartModalRef.current) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          handleCreateNewBoard();
+        }
+        return;
+      }
+
+      if (showNewBoardPromptRef.current) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setShowNewBoardPrompt(false);
+        }
+        return;
+      }
+
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
+
+      // Hold Control while using Pen tool -> temporary Eraser tool
+      if (e.key === 'Control' && !e.repeat) {
+        if (stateRef.current.tool === 'draw' && !ctrlTempEraserRef.current) {
+          ctrlTempEraserRef.current = true;
+          if (activeStrokeRef.current) {
+            clearHoldTimer();
+            const finished = activeStrokeRef.current;
+            finished.bounds = computeBounds(finished);
+            activeStrokeRef.current = null;
+            commitStrokes([...strokesRef.current, finished]);
+            erasedThisDragRef.current = false;
+            preEraseSnapshotRef.current = strokesRef.current;
+          }
+          setTool('eraser');
+          needsRenderRef.current = true;
+        }
+        return;
+      }
+      // Tab or ` (Backquote): loop strictly between Pen (draw) and Laser
+      if (
+        (e.key === 'Tab' || e.code === 'Backquote' || e.key === '`') &&
+        !mod &&
+        !e.altKey
+      ) {
+        e.preventDefault();
+        ctrlTempEraserRef.current = false;
+        if (activeLaserRef.current) {
+          laserStrokesRef.current.push(activeLaserRef.current);
+          activeLaserRef.current = null;
+          laserLastActivityRef.current = performance.now();
+        }
+        laserHoverTrailRef.current = [];
+        setTool((prev) => (prev === 'draw' ? 'laser' : 'draw'));
+        needsRenderRef.current = true;
+        return;
+      }
 
       if (e.code === 'Space') {
         e.preventDefault();
@@ -3835,6 +4348,7 @@ export default function App() {
       }
       if (mod && key === 'a') {
         e.preventDefault();
+        ctrlTempEraserRef.current = false;
         setTool('select');
         selectedIdsRef.current = new Set(strokesRef.current.map((s) => s.id));
         pivotRef.current = null;
@@ -3906,7 +4420,7 @@ export default function App() {
         return;
       }
 
-      // Number & Numpad 1-5 Color Shortcuts (without Shift/Ctrl)
+      // Number & Numpad 1-5 Color Shortcuts + Single-Key Tool Shortcuts (without Shift/Ctrl/Alt)
       if (!mod && !e.shiftKey && !e.altKey) {
         const digitMatch = e.code.match(/^(?:Digit|Numpad)([1-5])$/);
         if (digitMatch) {
@@ -3917,8 +4431,35 @@ export default function App() {
           }
         }
 
-        if (key === 'v' || key === 'a') setTool('select');
-        else if (key === 'h') setTool('hand');
+        if (activeLaserRef.current) {
+          laserStrokesRef.current.push(activeLaserRef.current);
+          activeLaserRef.current = null;
+          laserLastActivityRef.current = performance.now();
+        }
+
+        if (key === 'v') setTool('select');
+        else if (key === 'a') {
+          setTool('arrow');
+          showToast('Arrow Line');
+        } else if (key === 'r') {
+          if (
+            stateRef.current.tool !== 'rect' &&
+            stateRef.current.tool !== 'circle'
+          ) {
+            prevToolBeforeOneShotRef.current = stateRef.current.tool;
+          }
+          setTool('rect');
+          showToast('Rectangle (1x)');
+        } else if (key === 'c') {
+          if (
+            stateRef.current.tool !== 'rect' &&
+            stateRef.current.tool !== 'circle'
+          ) {
+            prevToolBeforeOneShotRef.current = stateRef.current.tool;
+          }
+          setTool('circle');
+          showToast('Circle (1x)');
+        } else if (key === 'h') setTool('hand');
         else if (key === 'd') {
           if (stateRef.current.tool !== 'draw') {
             setTool('draw');
@@ -3926,15 +4467,16 @@ export default function App() {
             const idx = DASH_STYLES.findIndex(
               (d) => d.id === stateRef.current.dashStyle
             );
-            const nextObj = DASH_STYLES[(idx + 1) % DASH_STYLES.length];
+            const next = DASH_STYLES[(idx + 1) % DASH_STYLES.length];
             handleCycleDash();
-            showToast(`Draw: ${nextObj.label}`);
+            showToast(`Stroke: ${next.label}`);
           }
-        }
-        else if (key === 'm') setTool('highlighter');
+        } else if (key === 'm') setTool('highlighter');
         else if (key === 'e') setTool('eraser');
-        else if (key === 'l') setTool('laser');
-        else if (key === 't') setTool('text');
+        else if (key === 'l') {
+          laserHoverTrailRef.current = [];
+          setTool((prev) => (prev === 'laser' ? 'draw' : 'laser'));
+        } else if (key === 't') setTool('text');
         else if (key === 'g') {
           setGridMode((prev) =>
             prev === 'dots' ? 'lines' : prev === 'lines' ? 'none' : 'dots'
@@ -3945,19 +4487,42 @@ export default function App() {
       }
     };
 
+    const restoreFromCtrlEraser = () => {
+      if (!ctrlTempEraserRef.current) return;
+      ctrlTempEraserRef.current = false;
+      if (preEraseSnapshotRef.current !== null) {
+        if (erasedThisDragRef.current) {
+          historyRef.current.past.push(preEraseSnapshotRef.current);
+          historyRef.current.future = [];
+          isDirtyRef.current = true;
+          syncFlags();
+          saveToStorage();
+        }
+        preEraseSnapshotRef.current = null;
+        erasedThisDragRef.current = false;
+      }
+      setTool('draw');
+      needsRenderRef.current = true;
+    };
+
     const onKeyUp = (e) => {
       if (e.code === 'Space') setIsSpacePressed(false);
+      if (e.key === 'Control') restoreFromCtrlEraser();
     };
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', restoreFromCtrlEraser);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', restoreFromCtrlEraser);
     };
   }, [
+    clearHoldTimer,
     commitStrokes,
     ensureImageLoaded,
+    handleCreateNewBoard,
     handleCycleDash,
     handleDeleteSelected,
     handleOpenBoardClick,
@@ -3967,7 +4532,9 @@ export default function App() {
     handleUndo,
     handleZoomFit,
     handleZoomReset,
+    saveToStorage,
     showToast,
+    syncFlags,
   ]);
 
   // --------------------------------------------------------------------------
@@ -4133,7 +4700,7 @@ export default function App() {
             onClick={() => setTool('select')}
             active={tool === 'select'}
             label="Select"
-            shortcut="V / A"
+            shortcut="V"
             isDark={isDark}
             iconColor={isDark ? '#38BDF8' : '#0284C7'}
           >
@@ -4452,6 +5019,16 @@ export default function App() {
 
           {/* File, Media Import & Export Controls */}
           <MacDockItem
+            id="file-new"
+            onClick={handleRequestNewBoard}
+            label="New File"
+            isDark={isDark}
+            iconColor={isDark ? '#38BDF8' : '#0284C7'}
+          >
+            {Icons.newFile}
+          </MacDockItem>
+
+          <MacDockItem
             id="file-import"
             onClick={() => mediaInputRef.current?.click()}
             label="Import Image / PDF"
@@ -4520,6 +5097,175 @@ export default function App() {
           }}
         >
           {toast}
+        </div>
+      )}
+
+      {/* New Board Save Confirmation Modal (Save / Don't Save / Cancel) */}
+      {showNewBoardPrompt && (
+        <div
+          onClick={() => setShowNewBoardPrompt(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{
+            backgroundColor: isDark
+              ? 'rgba(0, 0, 0, 0.55)'
+              : 'rgba(15, 23, 42, 0.28)',
+            backdropFilter: 'blur(3px)',
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-sm rounded-xl p-5 border ${
+              isDark
+                ? 'bg-[#1c1c1e] border-white/12 text-white'
+                : 'bg-white border-slate-900/12 text-slate-900'
+            }`}
+            style={{
+              boxShadow: isDark
+                ? '0 20px 60px rgba(0, 0, 0, 0.72)'
+                : '0 20px 60px rgba(15, 23, 42, 0.18)',
+            }}
+          >
+            <h2 className="text-sm font-semibold tracking-wide mb-1.5">
+              Save changes before creating a new board?
+            </h2>
+            <p
+              className={`text-xs mb-5 ${
+                isDark ? 'text-white/65' : 'text-slate-600'
+              }`}
+            >
+              Your current board has content. Choose whether to save it to a
+              file before starting a fresh canvas.
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowNewBoardPrompt(false)}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                  isDark
+                    ? 'bg-white/10 hover:bg-white/15 text-white/85'
+                    : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                }`}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleCreateNewBoard}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                  isDark
+                    ? 'bg-red-500/20 hover:bg-red-500/30 text-red-300'
+                    : 'bg-red-50 hover:bg-red-100 text-red-700'
+                }`}
+              >
+                Don&apos;t Save
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const saved = await handleSaveBoard();
+                  if (saved) {
+                    handleCreateNewBoard();
+                  }
+                }}
+                className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 hover:bg-sky-400 text-white transition-colors cursor-pointer"
+              >
+                Save
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Centered Start / Recent Files 3x3 Grid Overlay (40% width x 40% height) */}
+      {showStartModal && (
+        <div
+          onClick={handleCreateNewBoard}
+          className="fixed inset-0 z-50 flex items-center justify-center p-2"
+          style={{
+            backgroundColor: isDark
+              ? 'rgba(0, 0, 0, 0.45)'
+              : 'rgba(15, 23, 42, 0.22)',
+            backdropFilter: 'blur(3px)',
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`rounded-xl p-2.5 sm:p-3 flex flex-col border ${
+              isDark
+                ? 'bg-[#1c1c1e]/95 border-white/12 text-white'
+                : 'bg-white/95 border-slate-900/12 text-slate-900'
+            }`}
+            style={{
+              width: '40vw',
+              height: '40vh',
+              minWidth: 'min(92vw, 260px)',
+              minHeight: 'min(60vh, 220px)',
+              boxShadow: isDark
+                ? '0 20px 60px rgba(0, 0, 0, 0.72)'
+                : '0 20px 60px rgba(15, 23, 42, 0.18)',
+            }}
+          >
+            <div className="grid grid-cols-3 grid-rows-3 gap-2 w-full h-full">
+              {/* Slot 1: New File */}
+              <button
+                type="button"
+                onClick={handleCreateNewBoard}
+                className={`group flex flex-col items-center justify-center rounded-lg border border-dashed transition-all cursor-pointer ${
+                  isDark
+                    ? 'border-sky-400/50 bg-sky-500/10 hover:bg-sky-500/20 text-sky-300'
+                    : 'border-sky-600/45 bg-sky-500/8 hover:bg-sky-500/16 text-sky-700'
+                }`}
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  className="w-5 h-5 sm:w-6 sm:h-6 mb-1 transition-transform group-hover:scale-110"
+                >
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+                <span className="text-[10px] sm:text-xs font-semibold tracking-wide">
+                  New File
+                </span>
+              </button>
+
+              {/* Slots 2-9: Top 8 Recent Files (Blank space if empty) */}
+              {Array.from({ length: 8 }).map((_, idx) => {
+                const entry = recentFiles[idx];
+                if (!entry) {
+                  return <div key={`empty-${idx}`} className="w-full h-full" />;
+                }
+                return (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    onClick={() => handleOpenRecentBoard(entry)}
+                    title={entry.name}
+                    className={`group relative flex flex-col overflow-hidden rounded-lg border transition-all cursor-pointer text-left ${
+                      isDark
+                        ? 'border-white/12 hover:border-sky-400/70 bg-black/30'
+                        : 'border-slate-900/12 hover:border-sky-600/70 bg-slate-100/70'
+                    }`}
+                  >
+                    <div className="flex-1 w-full overflow-hidden">
+                      <RecentBoardPreview entry={entry} />
+                    </div>
+                    <div
+                      className={`w-full px-1.5 py-0.5 text-[9px] sm:text-[10px] font-medium truncate ${
+                        isDark
+                          ? 'bg-neutral-900/85 text-white/90'
+                          : 'bg-white/90 text-slate-800'
+                      }`}
+                    >
+                      {entry.name || 'Untitled'}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
       )}
     </div>
