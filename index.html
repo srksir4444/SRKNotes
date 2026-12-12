@@ -20,7 +20,6 @@
           console.error('Failed to load initial .srknotes file:', err);
         }
 
-        // Helper to build a file handle compatible with WhiteboardApp.jsx
         function createSrkHandle(filePath) {
           const parts = filePath.split(/[\\/]/);
           const fileName = parts[parts.length - 1] || 'Untitled.srknotes';
@@ -49,33 +48,41 @@
           };
         }
 
-        // 2. Connect Save (Ctrl+S) to native Windows .srknotes save & overwrite
-        window.showSaveFilePicker = async function () {
-          if (initialOpenedPath) {
-            const p = initialOpenedPath;
-            initialOpenedPath = null;
-            return createSrkHandle(p);
-          }
-          const chosenPath = await window.__srkBridge.showSaveDialog();
-          if (!chosenPath) {
-            const abortErr = new Error('User cancelled save');
-            abortErr.name = 'AbortError';
-            throw abortErr;
-          }
-          return createSrkHandle(chosenPath);
-        };
+        // 2. Force-override Save (Ctrl+S) to native Windows .srknotes save & overwrite
+        Object.defineProperty(window, 'showSaveFilePicker', {
+          configurable: true,
+          writable: true,
+          value: async function () {
+            if (initialOpenedPath) {
+              const p = initialOpenedPath;
+              initialOpenedPath = null;
+              return createSrkHandle(p);
+            }
+            const chosenPath = await window.__srkBridge.showSaveDialog();
+            if (!chosenPath) {
+              const abortErr = new Error('User cancelled save');
+              abortErr.name = 'AbortError';
+              throw abortErr;
+            }
+            return createSrkHandle(chosenPath);
+          },
+        });
 
-        // 3. Connect Open (Ctrl+O) to native Windows .srknotes file picker
-        window.showOpenFilePicker = async function () {
-          const chosenPath = await window.__srkBridge.showOpenDialog();
-          if (!chosenPath) {
-            const abortErr = new Error('User cancelled open');
-            abortErr.name = 'AbortError';
-            throw abortErr;
-          }
-          initialOpenedPath = null;
-          return [createSrkHandle(chosenPath)];
-        };
+        // 3. Force-override Open (Ctrl+O) to native Windows .srknotes file picker
+        Object.defineProperty(window, 'showOpenFilePicker', {
+          configurable: true,
+          writable: true,
+          value: async function () {
+            const chosenPath = await window.__srkBridge.showOpenDialog();
+            if (!chosenPath) {
+              const abortErr = new Error('User cancelled open');
+              abortErr.name = 'AbortError';
+              throw abortErr;
+            }
+            initialOpenedPath = null;
+            return [createSrkHandle(chosenPath)];
+          },
+        });
 
         // 4. If user double-clicks another .srknotes file while SRKNotes is already open
         window.__srkBridge.onOpenFile((data) => {
