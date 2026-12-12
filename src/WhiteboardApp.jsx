@@ -12,7 +12,7 @@ import React, {
 // ============================================================================
 
 const STORAGE_KEY = 'teaching_whiteboard_v3_state';
-const DOCK_POSITIONS = ['top', 'right', 'bottom', 'left'];
+const DOCK_POSITIONS = ['top', 'bottom', 'right', 'left'];
 const THEME_ORDER = ['dark-1', 'dark-2', 'light-1', 'light-2'];
 
 const CANVAS_THEMES = {
@@ -104,30 +104,69 @@ function makeId() {
   return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+const TEXT_FONT_FAMILY = 'Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+let _measureCtx = null;
+function measureTextBox(text, fontSize = 24) {
+  if (!_measureCtx && typeof document !== 'undefined') {
+    const c = document.createElement('canvas');
+    _measureCtx = c.getContext('2d');
+  }
+  const lines = String(text || '').split('\n');
+  const lineHeight = fontSize * 1.28;
+  let maxW = 24;
+  if (_measureCtx) {
+    _measureCtx.font = `500 ${fontSize}px ${TEXT_FONT_FAMILY}`;
+    for (let i = 0; i < lines.length; i++) {
+      const m = _measureCtx.measureText(lines[i] || ' ');
+      if (m.width > maxW) maxW = m.width;
+    }
+  } else {
+    maxW = Math.max(24, ...lines.map((l) => l.length * fontSize * 0.6));
+  }
+  return {
+    w: Math.max(24, maxW + 8),
+    h: Math.max(lineHeight, lines.length * lineHeight),
+    lineHeight,
+    lines,
+  };
+}
+
+function strokeSizeToFontSize(size) {
+  if (size <= 4) return 22;
+  if (size <= 6) return 30;
+  return 44;
+}
+
 // ============================================================================
 // 2. GEOMETRY, AABB, HIT TESTING, TRANSFORMS & HOLD-TO-SHAPE RECOGNITION
 // ============================================================================
 
 function computeBounds(item) {
-  if (item.type === 'image') {
-    const cx = item.x + item.w * 0.5;
-    const cy = item.y + item.h * 0.5;
+  if (item.type === 'image' || item.type === 'text') {
+    const dims =
+      item.type === 'text'
+        ? measureTextBox(item.text, item.fontSize || 24)
+        : { w: item.w, h: item.h };
+    const w = dims.w;
+    const h = dims.h;
+    const cx = item.x + w * 0.5;
+    const cy = item.y + h * 0.5;
     const rot = item.rotation || 0;
     if (Math.abs(rot) < 0.0001) {
       return {
         minX: item.x,
         minY: item.y,
-        maxX: item.x + item.w,
-        maxY: item.y + item.h,
+        maxX: item.x + w,
+        maxY: item.y + h,
       };
     }
     const cos = Math.cos(rot);
     const sin = Math.sin(rot);
     const corners = [
       { x: item.x, y: item.y },
-      { x: item.x + item.w, y: item.y },
-      { x: item.x + item.w, y: item.y + item.h },
-      { x: item.x, y: item.y + item.h },
+      { x: item.x + w, y: item.y },
+      { x: item.x + w, y: item.y + h },
+      { x: item.x, y: item.y + h },
     ];
     let minX = Infinity,
       minY = Infinity,
@@ -232,9 +271,13 @@ function isPointNearStroke(wx, wy, item, thresholdWorld) {
     return false;
   }
 
-  if (item.type === 'image') {
-    const cx = item.x + item.w * 0.5;
-    const cy = item.y + item.h * 0.5;
+  if (item.type === 'image' || item.type === 'text') {
+    const dims =
+      item.type === 'text'
+        ? measureTextBox(item.text, item.fontSize || 24)
+        : { w: item.w, h: item.h };
+    const cx = item.x + dims.w * 0.5;
+    const cy = item.y + dims.h * 0.5;
     const rot = -(item.rotation || 0);
     const cos = Math.cos(rot);
     const sin = Math.sin(rot);
@@ -244,9 +287,9 @@ function isPointNearStroke(wx, wy, item, thresholdWorld) {
     const ly = cy + dx * sin + dy * cos;
     return (
       lx >= item.x - thresholdWorld &&
-      lx <= item.x + item.w + thresholdWorld &&
+      lx <= item.x + dims.w + thresholdWorld &&
       ly >= item.y - thresholdWorld &&
-      ly <= item.y + item.h + thresholdWorld
+      ly <= item.y + dims.h + thresholdWorld
     );
   }
 
@@ -289,7 +332,7 @@ function isPointNearStroke(wx, wy, item, thresholdWorld) {
 }
 
 function translateItem(item, dx, dy) {
-  if (item.type === 'image') {
+  if (item.type === 'image' || item.type === 'text') {
     const moved = { ...item, x: item.x + dx, y: item.y + dy };
     moved.bounds = computeBounds(moved);
     return moved;
@@ -318,6 +361,24 @@ function scaleItem(item, anchorX, anchorY, sx, sy) {
     scaled.bounds = computeBounds(scaled);
     return scaled;
   }
+  if (item.type === 'text') {
+    const oldDims = measureTextBox(item.text, item.fontSize || 24);
+    const cx = item.x + oldDims.w * 0.5;
+    const cy = item.y + oldDims.h * 0.5;
+    const newCx = anchorX + (cx - anchorX) * sx;
+    const newCy = anchorY + (cy - anchorY) * sy;
+    const scaleFactor = Math.max(0.2, (Math.abs(sx) + Math.abs(sy)) * 0.5);
+    const newFontSize = Math.max(10, Math.min(240, (item.fontSize || 24) * scaleFactor));
+    const newDims = measureTextBox(item.text, newFontSize);
+    const scaled = {
+      ...item,
+      x: newCx - newDims.w * 0.5,
+      y: newCy - newDims.h * 0.5,
+      fontSize: newFontSize,
+    };
+    scaled.bounds = computeBounds(scaled);
+    return scaled;
+  }
   const scaledPts = item.points.map((p) => ({
     ...p,
     x: anchorX + (p.x - anchorX) * sx,
@@ -331,17 +392,21 @@ function scaleItem(item, anchorX, anchorY, sx, sy) {
 function rotateItem(item, pivotX, pivotY, deltaAngle) {
   const cos = Math.cos(deltaAngle);
   const sin = Math.sin(deltaAngle);
-  if (item.type === 'image') {
-    const cx = item.x + item.w * 0.5;
-    const cy = item.y + item.h * 0.5;
+  if (item.type === 'image' || item.type === 'text') {
+    const dims =
+      item.type === 'text'
+        ? measureTextBox(item.text, item.fontSize || 24)
+        : { w: item.w, h: item.h };
+    const cx = item.x + dims.w * 0.5;
+    const cy = item.y + dims.h * 0.5;
     const dx = cx - pivotX;
     const dy = cy - pivotY;
     const newCx = pivotX + dx * cos - dy * sin;
     const newCy = pivotY + dx * sin + dy * cos;
     const rotated = {
       ...item,
-      x: newCx - item.w * 0.5,
-      y: newCy - item.h * 0.5,
+      x: newCx - dims.w * 0.5,
+      y: newCy - dims.h * 0.5,
       rotation: (item.rotation || 0) + deltaAngle,
     };
     rotated.bounds = computeBounds(rotated);
@@ -859,6 +924,30 @@ function drawStroke(ctx, item, themeId, imageCache) {
     return;
   }
 
+  if (item.type === 'text') {
+    const fontSize = item.fontSize || 24;
+    const dims = measureTextBox(item.text, fontSize);
+    const colorHex = getAdaptiveColor(item.colorId, themeId);
+    ctx.save();
+    const cx = item.x + dims.w * 0.5;
+    const cy = item.y + dims.h * 0.5;
+    ctx.translate(cx, cy);
+    if (item.rotation) ctx.rotate(item.rotation);
+    ctx.font = `500 ${fontSize}px ${TEXT_FONT_FAMILY}`;
+    ctx.fillStyle = colorHex;
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'left';
+    for (let i = 0; i < dims.lines.length; i++) {
+      ctx.fillText(
+        dims.lines[i],
+        -dims.w * 0.5 + 2,
+        -dims.h * 0.5 + i * dims.lineHeight
+      );
+    }
+    ctx.restore();
+    return;
+  }
+
   const pts = item.points;
   if (!pts || pts.length === 0) return;
 
@@ -1107,6 +1196,7 @@ function MacDock({ children, isDark, uiDropShadow, position = 'top' }) {
   const pointerRef = useRef({ x: -9999, y: -9999, active: false });
   const rafRef = useRef(null);
   const [isTouchOrCompact, setIsTouchOrCompact] = useState(false);
+  const [verticalFitScale, setVerticalFitScale] = useState(1);
 
   const isVertical = position === 'left' || position === 'right';
 
@@ -1115,10 +1205,18 @@ function MacDock({ children, isDark, uiDropShadow, position = 'top' }) {
       const coarse =
         typeof window !== 'undefined' &&
         window.matchMedia('(pointer: coarse)').matches;
-      const compact =
-        typeof window !== 'undefined' &&
-        (isVertical ? window.innerHeight < 760 : window.innerWidth < 920);
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 900;
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+      const compact = isVertical ? vh < 340 : vw < 920;
       setIsTouchOrCompact(coarse || compact);
+      if (isVertical) {
+        // 19 icon rows + 6 dividers: ensure full 2-column sidebar always fits vertically
+        const targetHeight = 540;
+        const fit = Math.max(0.62, Math.min(1, (vh - 20) / targetHeight));
+        setVerticalFitScale(fit);
+      } else {
+        setVerticalFitScale(1);
+      }
     };
     checkEnv();
     window.addEventListener('resize', checkEnv);
@@ -1147,10 +1245,12 @@ function MacDock({ children, isDark, uiDropShadow, position = 'top' }) {
         item.vel = 0;
         item.el.style.width = `${item.baseW}px`;
         item.el.style.height = `${item.baseH}px`;
+        item.el.style.transform = '';
+        item.el.style.zIndex = '';
         item.el.style.marginLeft = isVertical ? '0px' : '2px';
         item.el.style.marginRight = isVertical ? '0px' : '2px';
-        item.el.style.marginTop = isVertical ? '2px' : '0px';
-        item.el.style.marginBottom = isVertical ? '2px' : '0px';
+        item.el.style.marginTop = isVertical ? '0px' : '0px';
+        item.el.style.marginBottom = isVertical ? '0px' : '0px';
       });
       return;
     }
@@ -1159,8 +1259,8 @@ function MacDock({ children, isDark, uiDropShadow, position = 'top' }) {
     const DAMPING = 28;
     const MASS = 0.5;
     const RADIUS_MAIN = 150;
-    const PROXIMITY_CROSS = 125;
-    const MAX_SCALE = 2.15;
+    const PROXIMITY_CROSS = isVertical ? 160 : 125;
+    const MAX_SCALE = isVertical ? 1.8 : 2.15;
 
     let lastTime = performance.now();
 
@@ -1192,9 +1292,11 @@ function MacDock({ children, isDark, uiDropShadow, position = 'top' }) {
         let targetScale = 1;
         if (clampedCross > 0.005) {
           const rect = item.el.getBoundingClientRect();
+          const cx = rect.left + rect.width * 0.5;
+          const cy = rect.top + rect.height * 0.5;
           const distMain = isVertical
-            ? Math.abs(py - (rect.top + rect.height * 0.5))
-            : Math.abs(px - (rect.left + rect.width * 0.5));
+            ? Math.hypot(px - cx, py - cy)
+            : Math.abs(px - cx);
           if (distMain < RADIUS_MAIN) {
             const bell = 0.5 * (1 + Math.cos((distMain / RADIUS_MAIN) * Math.PI));
             targetScale = 1 + (MAX_SCALE - 1) * bell * clampedCross;
@@ -1216,15 +1318,21 @@ function MacDock({ children, isDark, uiDropShadow, position = 'top' }) {
         }
 
         const s = Math.max(1, item.scale);
-        item.el.style.width = `${(item.baseW * s).toFixed(2)}px`;
-        item.el.style.height = `${(item.baseH * s).toFixed(2)}px`;
-        const extraMargin = Number(((s - 1) * 4).toFixed(2));
         if (isVertical) {
-          item.el.style.marginTop = `${2 + extraMargin}px`;
-          item.el.style.marginBottom = `${2 + extraMargin}px`;
+          item.el.style.width = `${item.baseW}px`;
+          item.el.style.height = `${item.baseH}px`;
           item.el.style.marginLeft = '0px';
           item.el.style.marginRight = '0px';
+          item.el.style.marginTop = '0px';
+          item.el.style.marginBottom = '0px';
+          item.el.style.transform = s > 1.002 ? `scale(${s.toFixed(3)})` : '';
+          item.el.style.zIndex = s > 1.05 ? String(Math.round(s * 20)) : '';
         } else {
+          item.el.style.transform = '';
+          item.el.style.zIndex = '';
+          item.el.style.width = `${(item.baseW * s).toFixed(2)}px`;
+          item.el.style.height = `${(item.baseH * s).toFixed(2)}px`;
+          const extraMargin = Number(((s - 1) * 4).toFixed(2));
           item.el.style.marginLeft = `${2 + extraMargin}px`;
           item.el.style.marginRight = `${2 + extraMargin}px`;
           item.el.style.marginTop = '0px';
@@ -1262,11 +1370,9 @@ function MacDock({ children, isDark, uiDropShadow, position = 'top' }) {
       : 'fixed left-2 top-0 bottom-0 z-30 flex items-center pointer-events-none py-2';
 
   const innerLayoutClass = isVertical
-    ? `pointer-events-auto flex flex-col flex-nowrap py-2 px-1 ${
-        position === 'right' ? 'items-end' : 'items-start'
-      } ${
+    ? `pointer-events-auto grid grid-cols-2 gap-x-1.5 gap-y-1 py-1.5 px-1 justify-items-center items-center ${
         isTouchOrCompact
-          ? 'overflow-y-auto max-h-full gap-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden'
+          ? 'overflow-y-auto max-h-full [scrollbar-width:none] [&::-webkit-scrollbar]:hidden'
           : 'overflow-visible'
       }`
     : `pointer-events-auto flex flex-row flex-nowrap py-1 px-2 ${
@@ -1279,7 +1385,13 @@ function MacDock({ children, isDark, uiDropShadow, position = 'top' }) {
 
   return (
     <DockSpringContext.Provider
-      value={{ registerItem, isTouchOrCompact, position, isVertical }}
+      value={{
+        registerItem,
+        isTouchOrCompact,
+        position,
+        isVertical,
+        verticalFitScale,
+      }}
     >
       <div ref={containerRef} className={outerPosClass}>
         <div className={innerLayoutClass} style={{ filter: uiDropShadow }}>
@@ -1310,8 +1422,17 @@ function MacDockItem({
 
   const pos = dock?.position || 'top';
   const isVertical = dock?.isVertical || false;
-  const w = dock?.isTouchOrCompact ? Math.max(32, baseWidth) : baseWidth;
-  const h = dock?.isTouchOrCompact ? Math.max(32, baseHeight) : baseHeight;
+  const vScale = isVertical ? dock?.verticalFitScale ?? 1 : 1;
+  const w = isVertical
+    ? Math.round(Math.min(baseWidth, baseWidth > 28 ? 30 : 22) * vScale)
+    : dock?.isTouchOrCompact
+    ? Math.max(32, baseWidth)
+    : baseWidth;
+  const h = isVertical
+    ? Math.round(Math.min(baseHeight, 22) * vScale)
+    : dock?.isTouchOrCompact
+    ? Math.max(32, baseHeight)
+    : baseHeight;
 
   useEffect(() => {
     if (dock && btnRef.current) {
@@ -1370,8 +1491,8 @@ function MacDockItem({
         height: `${h}px`,
         marginLeft: isVertical ? '0px' : '2px',
         marginRight: isVertical ? '0px' : '2px',
-        marginTop: isVertical ? '2px' : '0px',
-        marginBottom: isVertical ? '2px' : '0px',
+        marginTop: '0px',
+        marginBottom: '0px',
         color: resolvedColor,
         transformOrigin,
         filter:
@@ -1458,6 +1579,13 @@ const Icons = {
       <path d="M22 7h-1.5" />
       <path d="M20.5 3.5l-1 1" />
       <path d="M20.5 10.5l-1-1" />
+    </svg>
+  ),
+  text: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <path d="M5 6V4h14v2" />
+      <path d="M12 4v16" />
+      <path d="M9 20h6" />
     </svg>
   ),
   dashDraw: (
@@ -1657,6 +1785,9 @@ export default function App() {
   const [canRedo, setCanRedo] = useState(false);
   const [isSpacePressed, setIsSpacePressed] = useState(false);
   const [toast, setToast] = useState(null);
+  const [editingText, setEditingText] = useState(null); // { id, text, x, y, fontSize, colorId, isNew, openedAt }
+  const editingTextRef = useRef(null);
+  const textAreaRef = useRef(null);
 
   const activeColorKey =
     tool === 'highlighter'
@@ -1686,7 +1817,7 @@ export default function App() {
   const laserStrokesRef = useRef([]); // { id, colorId, points: [{x,y}], createdAt }
   const activeLaserRef = useRef(null);
   const laserLastActivityRef = useRef(0);
-  const laserHoverTrailRef = useRef([]); // [{ x, y, t }]
+  const laserHoverTrailRef = useRef([]); // [{ x, y, t, kind: 'laser' | 'draw' }]
 
   // Hold-to-Shape Recognition Ref
   const holdTimerRef = useRef(null);
@@ -1715,9 +1846,11 @@ export default function App() {
     dockPosition,
     isSpacePressed,
     focusMode,
+    editingTextId: null,
   });
 
   useEffect(() => {
+    editingTextRef.current = editingText;
     stateRef.current = {
       theme,
       tool,
@@ -1730,6 +1863,7 @@ export default function App() {
       dockPosition,
       isSpacePressed,
       focusMode,
+      editingTextId: editingText && !editingText.isNew ? editingText.id : null,
     };
     needsRenderRef.current = true;
   }, [
@@ -1744,6 +1878,7 @@ export default function App() {
     dockPosition,
     isSpacePressed,
     focusMode,
+    editingText,
   ]);
 
   const showToast = useCallback((msg) => {
@@ -1855,6 +1990,18 @@ export default function App() {
       let changed = false;
       const updated = strokesRef.current.map((s) => {
         if (!selectedIdsRef.current.has(s.id) || s.type === 'image') return s;
+        if (s.type === 'text') {
+          const textPatch = {};
+          if (patch.colorId !== undefined) textPatch.colorId = patch.colorId;
+          if (patch.size !== undefined) {
+            textPatch.fontSize = strokeSizeToFontSize(patch.size);
+          }
+          if (Object.keys(textPatch).length === 0) return s;
+          changed = true;
+          const next = { ...s, ...textPatch };
+          next.bounds = computeBounds(next);
+          return next;
+        }
         changed = true;
         const next = { ...s, ...patch };
         next.bounds = computeBounds(next);
@@ -1866,6 +2013,60 @@ export default function App() {
     },
     [commitStrokes]
   );
+
+  const commitEditingText = useCallback(
+    (draft) => {
+      if (!draft) return;
+      const trimmed = draft.text.replace(/\s+$/g, '');
+      if (!trimmed) {
+        if (!draft.isNew) {
+          commitStrokes(strokesRef.current.filter((s) => s.id !== draft.id));
+        }
+        setEditingText(null);
+        return;
+      }
+      if (draft.isNew) {
+        const newItem = {
+          id: draft.id,
+          type: 'text',
+          text: trimmed,
+          x: draft.x,
+          y: draft.y,
+          fontSize: draft.fontSize,
+          colorId: draft.colorId,
+          rotation: 0,
+        };
+        newItem.bounds = computeBounds(newItem);
+        commitStrokes([...strokesRef.current, newItem]);
+      } else {
+        const updated = strokesRef.current.map((s) => {
+          if (s.id !== draft.id) return s;
+          const next = { ...s, text: trimmed };
+          next.bounds = computeBounds(next);
+          return next;
+        });
+        commitStrokes(updated);
+      }
+      setEditingText(null);
+      needsRenderRef.current = true;
+    },
+    [commitStrokes]
+  );
+
+  useEffect(() => {
+    if (editingText && textAreaRef.current) {
+      const el = textAreaRef.current;
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+      const raf = requestAnimationFrame(() => {
+        if (textAreaRef.current) {
+          textAreaRef.current.focus();
+        }
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [editingText?.id]);
 
   const handleSelectColor = useCallback(
     (newColorId) => {
@@ -2477,6 +2678,9 @@ export default function App() {
       for (let i = 0; i < strokes.length; i++) {
         const s = strokes[i];
         if (s.type === 'highlighter' || s.type === 'image') continue;
+        if (s.type === 'text' && s.id === stateRef.current.editingTextId) {
+          continue;
+        }
         if (!boxesIntersect(s.bounds || computeBounds(s), viewBounds)) continue;
         drawStroke(ctx, s, curTheme, imageCacheRef.current);
       }
@@ -2660,55 +2864,105 @@ export default function App() {
         }
       }
 
-      // Pass G: Screen-Space Smooth Tapered Laser Hover Comet Trail
+      // Pass G: Screen-Space Smooth Tapered Hover Trail (Laser Comet vs Pen Ink Trail)
       if (hasLaserHover) {
-        const HOVER_LIFE = 580;
+        const isLaserTrail =
+          laserHoverTrailRef.current[laserHoverTrailRef.current.length - 1]
+            ?.kind !== 'draw';
+        const HOVER_LIFE = isLaserTrail ? 580 : 480;
         const hTrail = laserHoverTrailRef.current.filter(
           (pt) => now - pt.t < HOVER_LIFE
         );
         laserHoverTrailRef.current = hTrail;
-        if (hTrail.length > 1) {
-          const laserHex = getAdaptiveColor(
-            stateRef.current.toolColors.laser,
-            curTheme
-          );
+        if (hTrail.length > 0) {
+          const trailHex = isLaserTrail
+            ? getAdaptiveColor(stateRef.current.toolColors.laser, curTheme)
+            : getAdaptiveColor(stateRef.current.toolColors.draw, curTheme);
           ctx.save();
           ctx.lineCap = 'round';
           ctx.lineJoin = 'round';
           for (let i = 1; i < hTrail.length; i++) {
             const p0 = hTrail[i - 1];
             const p1 = hTrail[i];
+            if (p0.kind !== p1.kind) continue;
             const life = Math.max(0, 1 - (now - p1.t) / HOVER_LIFE);
             const ease = life * life;
-            ctx.strokeStyle = laserHex;
-            ctx.globalAlpha = ease * 0.65;
-            ctx.lineWidth = Math.max(0.8, ease * 8.5);
-            ctx.beginPath();
-            ctx.moveTo(p0.x, p0.y);
-            ctx.lineTo(p1.x, p1.y);
-            ctx.stroke();
+            if (isLaserTrail) {
+              ctx.strokeStyle = trailHex;
+              ctx.globalAlpha = ease * 0.65;
+              ctx.lineWidth = Math.max(0.8, ease * 8.5);
+              ctx.beginPath();
+              ctx.moveTo(p0.x, p0.y);
+              ctx.lineTo(p1.x, p1.y);
+              ctx.stroke();
 
-            if (life > 0.35) {
-              ctx.strokeStyle = '#FFFFFF';
-              ctx.globalAlpha = ease * 0.9;
-              ctx.lineWidth = Math.max(0.5, ease * 2.6);
+              if (life > 0.35) {
+                ctx.strokeStyle = '#FFFFFF';
+                ctx.globalAlpha = ease * 0.9;
+                ctx.lineWidth = Math.max(0.5, ease * 2.6);
+                ctx.beginPath();
+                ctx.moveTo(p0.x, p0.y);
+                ctx.lineTo(p1.x, p1.y);
+                ctx.stroke();
+              }
+            } else {
+              // Longer, thicker crisp Pen hover trail
+              ctx.strokeStyle = trailHex;
+              ctx.globalAlpha = ease * 0.6;
+              ctx.lineWidth = Math.max(
+                1.2,
+                ease *
+                  Math.min(
+                    9,
+                    Math.max(5.5, (stateRef.current.strokeSize || 4) * 1.3)
+                  )
+              );
               ctx.beginPath();
               ctx.moveTo(p0.x, p0.y);
               ctx.lineTo(p1.x, p1.y);
               ctx.stroke();
             }
           }
-          // Glowing tip dot
+
           const tip = hTrail[hTrail.length - 1];
           const tipLife = Math.max(0, 1 - (now - tip.t) / HOVER_LIFE);
-          if (tipLife > 0.1) {
-            ctx.fillStyle = laserHex;
-            ctx.shadowColor = laserHex;
-            ctx.shadowBlur = 12;
-            ctx.globalAlpha = tipLife;
-            ctx.beginPath();
-            ctx.arc(tip.x, tip.y, 4.2 * tipLife, 0, Math.PI * 2);
-            ctx.fill();
+          if (tipLife > 0.08) {
+            if (isLaserTrail) {
+              // Distinct Laser Reticle + Glowing Emitter Ring
+              ctx.strokeStyle = trailHex;
+              ctx.globalAlpha = tipLife * 0.85;
+              ctx.lineWidth = 1.6;
+              ctx.beginPath();
+              ctx.arc(tip.x, tip.y, 9.5, 0, Math.PI * 2);
+              ctx.stroke();
+
+              ctx.fillStyle = trailHex;
+              ctx.shadowColor = trailHex;
+              ctx.shadowBlur = 14;
+              ctx.globalAlpha = tipLife;
+              ctx.beginPath();
+              ctx.arc(tip.x, tip.y, 4.4 * tipLife, 0, Math.PI * 2);
+              ctx.fill();
+
+              ctx.shadowBlur = 0;
+              ctx.fillStyle = '#FFFFFF';
+              ctx.beginPath();
+              ctx.arc(tip.x, tip.y, 1.8 * tipLife, 0, Math.PI * 2);
+              ctx.fill();
+            } else {
+              // Crisp Pen nib dot
+              ctx.fillStyle = trailHex;
+              ctx.globalAlpha = tipLife * 0.9;
+              ctx.beginPath();
+              ctx.arc(
+                tip.x,
+                tip.y,
+                Math.max(2.6, (stateRef.current.strokeSize || 4) * 0.56),
+                0,
+                Math.PI * 2
+              );
+              ctx.fill();
+            }
           }
           ctx.restore();
         }
@@ -2767,6 +3021,60 @@ export default function App() {
       if (e.button === 2) return;
       const canvas = canvasRef.current;
       if (!canvas) return;
+
+      const { tool: curTool, isSpacePressed: spaceDown } = stateRef.current;
+
+      // If a text editor is currently open, clicking on canvas commits & closes it cleanly
+      if (editingTextRef.current) {
+        e.preventDefault();
+        commitEditingText(editingTextRef.current);
+        if (curTool === 'text') return;
+      }
+
+      // TEXT TOOL (Prevent default & skip pointer capture so textarea keeps keyboard focus)
+      if (curTool === 'text' && e.button !== 1 && !spaceDown) {
+        e.preventDefault();
+        const worldPt = screenToWorld(e.clientX, e.clientY);
+        const cam = cameraRef.current;
+        const threshold = 10 / cam.zoom;
+        let hitText = null;
+        for (let i = strokesRef.current.length - 1; i >= 0; i--) {
+          const item = strokesRef.current[i];
+          if (
+            item.type === 'text' &&
+            isPointNearStroke(worldPt.x, worldPt.y, item, threshold)
+          ) {
+            hitText = item;
+            break;
+          }
+        }
+        if (hitText) {
+          setEditingText({
+            id: hitText.id,
+            text: hitText.text,
+            x: hitText.x,
+            y: hitText.y,
+            fontSize: hitText.fontSize || 24,
+            colorId: hitText.colorId,
+            isNew: false,
+            openedAt: performance.now(),
+          });
+        } else {
+          const fontSize = strokeSizeToFontSize(stateRef.current.strokeSize);
+          setEditingText({
+            id: makeId(),
+            text: '',
+            x: worldPt.x,
+            y: worldPt.y - fontSize * 0.55,
+            fontSize,
+            colorId: stateRef.current.toolColors.draw,
+            isNew: true,
+            openedAt: performance.now(),
+          });
+        }
+        return;
+      }
+
       canvas.setPointerCapture(e.pointerId);
 
       // Multi-Touch Pinch-to-Zoom & 2-Finger Pan
@@ -2793,8 +3101,6 @@ export default function App() {
           return;
         }
       }
-
-      const { tool: curTool, isSpacePressed: spaceDown } = stateRef.current;
 
       // Panning (Middle Click, Space+Drag, or Hand tool)
       if (e.button === 1 || spaceDown || curTool === 'hand') {
@@ -2902,6 +3208,28 @@ export default function App() {
         }
 
         if (hitItem) {
+          // Double-click text item in Select tool to edit inline
+          if (hitItem.type === 'text' && e.detail >= 2) {
+            e.preventDefault();
+            try {
+              canvas.releasePointerCapture(e.pointerId);
+            } catch {
+              // ignore
+            }
+            selectedIdsRef.current.clear();
+            pivotRef.current = null;
+            setEditingText({
+              id: hitItem.id,
+              text: hitItem.text,
+              x: hitItem.x,
+              y: hitItem.y,
+              fontSize: hitItem.fontSize || 24,
+              colorId: hitItem.colorId,
+              isNew: false,
+              openedAt: performance.now(),
+            });
+            return;
+          }
           if (e.shiftKey) {
             if (selectedIdsRef.current.has(hitItem.id)) {
               selectedIdsRef.current.delete(hitItem.id);
@@ -3002,7 +3330,7 @@ export default function App() {
         needsRenderRef.current = true;
       }
     },
-    [clearHoldTimer, scheduleHoldRecognition, screenToWorld]
+    [clearHoldTimer, commitEditingText, scheduleHoldRecognition, screenToWorld]
   );
 
   const handlePointerMove = useCallback(
@@ -3207,12 +3535,17 @@ export default function App() {
         return;
       }
 
-      // Laser Hover Comet Trail (Speed-adaptive sub-pixel interpolation every 2.5px)
-      if (stateRef.current.tool === 'laser' && e.buttons === 0) {
+      // Laser & Pen Hover Comet Trail (Speed-adaptive sub-pixel interpolation every 2.5px)
+      if (
+        (stateRef.current.tool === 'laser' ||
+          stateRef.current.tool === 'draw') &&
+        e.buttons === 0
+      ) {
+        const kind = stateRef.current.tool;
         const now = performance.now();
         const trail = laserHoverTrailRef.current;
         const last = trail[trail.length - 1];
-        if (last) {
+        if (last && last.kind === kind) {
           const dist = Math.hypot(e.clientX - last.x, e.clientY - last.y);
           if (dist > 1.5) {
             const steps = Math.min(40, Math.max(1, Math.ceil(dist / 2.5)));
@@ -3222,11 +3555,14 @@ export default function App() {
                 x: last.x + (e.clientX - last.x) * t,
                 y: last.y + (e.clientY - last.y) * t,
                 t: last.t + (now - last.t) * t,
+                kind,
               });
             }
           }
         } else {
-          trail.push({ x: e.clientX, y: e.clientY, t: now });
+          laserHoverTrailRef.current = [
+            { x: e.clientX, y: e.clientY, t: now, kind },
+          ];
         }
         needsRenderRef.current = true;
         return;
@@ -3437,17 +3773,41 @@ export default function App() {
         return;
       }
 
-      // Escape: Exit Focus Mode, clear selection & laser, switch to Select, Fill=None, Stroke=Draw
+      // Escape: First press does full reset (Focus off, clear selection & laser, Select, Fill=None, Stroke=Draw);
+      // subsequent presses loop between Pen (draw) and Select tools
       if (e.key === 'Escape') {
         e.preventDefault();
-        setFocusMode(false);
-        selectedIdsRef.current.clear();
-        pivotRef.current = null;
-        laserStrokesRef.current = [];
-        activeLaserRef.current = null;
-        setTool('select');
-        setFillMode('none');
-        setDashStyle('draw');
+        const {
+          tool: curTool,
+          focusMode: inFocus,
+          fillMode: curFill,
+          dashStyle: curDash,
+        } = stateRef.current;
+        const hasSelection = selectedIdsRef.current.size > 0;
+        const hasLaser =
+          laserStrokesRef.current.length > 0 ||
+          activeLaserRef.current !== null;
+
+        const alreadyCleanSelect =
+          curTool === 'select' &&
+          !inFocus &&
+          !hasSelection &&
+          !hasLaser &&
+          curFill === 'none' &&
+          curDash === 'draw';
+
+        if (alreadyCleanSelect) {
+          setTool('draw');
+        } else {
+          setFocusMode(false);
+          selectedIdsRef.current.clear();
+          pivotRef.current = null;
+          laserStrokesRef.current = [];
+          activeLaserRef.current = null;
+          setTool('select');
+          setFillMode('none');
+          setDashStyle('draw');
+        }
         needsRenderRef.current = true;
         return;
       }
@@ -3559,10 +3919,22 @@ export default function App() {
 
         if (key === 'v' || key === 'a') setTool('select');
         else if (key === 'h') setTool('hand');
-        else if (key === 'd') setTool('draw');
+        else if (key === 'd') {
+          if (stateRef.current.tool !== 'draw') {
+            setTool('draw');
+          } else {
+            const idx = DASH_STYLES.findIndex(
+              (d) => d.id === stateRef.current.dashStyle
+            );
+            const nextObj = DASH_STYLES[(idx + 1) % DASH_STYLES.length];
+            handleCycleDash();
+            showToast(`Draw: ${nextObj.label}`);
+          }
+        }
         else if (key === 'm') setTool('highlighter');
         else if (key === 'e') setTool('eraser');
         else if (key === 'l') setTool('laser');
+        else if (key === 't') setTool('text');
         else if (key === 'g') {
           setGridMode((prev) =>
             prev === 'dots' ? 'lines' : prev === 'lines' ? 'none' : 'dots'
@@ -3586,6 +3958,7 @@ export default function App() {
   }, [
     commitStrokes,
     ensureImageLoaded,
+    handleCycleDash,
     handleDeleteSelected,
     handleOpenBoardClick,
     handleRedo,
@@ -3606,13 +3979,14 @@ export default function App() {
       return 'cursor-grab active:cursor-grabbing';
     if (tool === 'select') return 'cursor-default';
     if (tool === 'eraser') return 'cursor-cell';
+    if (tool === 'text') return 'cursor-text';
     return 'cursor-crosshair';
   };
 
   const isDark = isDarkTheme(theme);
   const isVerticalDock = dockPosition === 'left' || dockPosition === 'right';
   const dockDividerClass = isVerticalDock
-    ? 'h-px w-4 my-1 shrink-0 opacity-25'
+    ? 'col-span-2 h-px w-8 my-0.5 mx-auto shrink-0 opacity-25'
     : 'w-px h-4 mx-1 mt-1 shrink-0 opacity-25';
   const dockPosIcon =
     dockPosition === 'right'
@@ -3647,8 +4021,12 @@ export default function App() {
       : Icons.fillNone;
 
   const uiDropShadow = isDark
-    ? 'drop-shadow(0 2px 6px rgba(0, 0, 0, 0.7))'
-    : 'drop-shadow(0 2px 5px rgba(15, 23, 42, 0.22))';
+    ? 'drop-shadow(0 2px 3px rgba(0, 0, 0, 0.98)) drop-shadow(0 6px 14px rgba(0, 0, 0, 0.92)) drop-shadow(0 0 8px rgba(0, 0, 0, 0.85))'
+    : 'drop-shadow(0 2px 3px rgba(15, 23, 42, 0.45)) drop-shadow(0 6px 14px rgba(15, 23, 42, 0.32)) drop-shadow(0 0 5px rgba(255, 255, 255, 0.9))';
+
+  const laserCursorUrl = `url("data:image/svg+xml;utf8,${encodeURIComponent(
+    `<svg xmlns='http://www.w3.org/2000/svg' width='28' height='28' viewBox='0 0 28 28'><circle cx='14' cy='14' r='9' fill='none' stroke='${activeLaserHex}' stroke-width='1.8' stroke-dasharray='3 2'/><circle cx='14' cy='14' r='3.5' fill='${activeLaserHex}'/><circle cx='14' cy='14' r='1.3' fill='#ffffff'/></svg>`
+  )}") 14 14, crosshair`;
 
   return (
     <div
@@ -3667,7 +4045,63 @@ export default function App() {
         onWheel={handleWheel}
         onContextMenu={(e) => e.preventDefault()}
         className={`block w-full h-full touch-none ${getCursorClass()}`}
+        style={
+          !isHidingTransformUI && !isSpacePressed && tool === 'laser'
+            ? { cursor: laserCursorUrl }
+            : undefined
+        }
       />
+
+      {/* Inline Floating Text Editor Overlay */}
+      {editingText && (
+        <textarea
+          ref={textAreaRef}
+          autoFocus
+          value={editingText.text}
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onChange={(e) =>
+            setEditingText((prev) =>
+              prev ? { ...prev, text: e.target.value } : null
+            )
+          }
+          onBlur={() => {
+            if (performance.now() - (editingText.openedAt || 0) < 180) {
+              textAreaRef.current?.focus();
+              return;
+            }
+            commitEditingText(editingText);
+          }}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (
+              e.key === 'Escape' ||
+              ((e.ctrlKey || e.metaKey) && e.key === 'Enter')
+            ) {
+              e.preventDefault();
+              commitEditingText(editingText);
+            }
+          }}
+          placeholder="Type text..."
+          rows={Math.max(1, editingText.text.split('\n').length)}
+          className="fixed z-40 bg-transparent outline-none resize-none overflow-hidden p-0.5 border border-dashed rounded select-text"
+          style={{
+            left: `${editingText.x * cameraRef.current.zoom + cameraRef.current.x}px`,
+            top: `${editingText.y * cameraRef.current.zoom + cameraRef.current.y}px`,
+            fontSize: `${editingText.fontSize * cameraRef.current.zoom}px`,
+            lineHeight: 1.28,
+            fontWeight: 500,
+            fontFamily: TEXT_FONT_FAMILY,
+            color: getAdaptiveColor(editingText.colorId, theme),
+            borderColor: currentThemeObj.selectionStroke,
+            width: `${Math.max(
+              140,
+              (measureTextBox(editingText.text || 'Type text...', editingText.fontSize).w + 24) *
+                cameraRef.current.zoom
+            )}px`,
+          }}
+        />
+      )}
 
       {/* Hidden File Inputs */}
       <input
@@ -3764,6 +4198,18 @@ export default function App() {
             iconColor={activeLaserHex}
           >
             {Icons.laser}
+          </MacDockItem>
+
+          <MacDockItem
+            id="tool-text"
+            onClick={() => setTool('text')}
+            active={tool === 'text'}
+            label="Text"
+            shortcut="T"
+            isDark={isDark}
+            iconColor={isDark ? '#34D399' : '#059669'}
+          >
+            {Icons.text}
           </MacDockItem>
 
           <span
