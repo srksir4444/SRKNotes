@@ -1,0 +1,4081 @@
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
+
+// ============================================================================
+// 1. CONSTANTS, THEMES, PALETTE & STROKE / FILL DEFINITIONS
+// ============================================================================
+
+const STORAGE_KEY = 'teaching_whiteboard_v3_state';
+const DOCK_POSITIONS = ['top', 'right', 'bottom', 'left'];
+const THEME_ORDER = ['dark-1', 'dark-2', 'light-1', 'light-2'];
+
+const CANVAS_THEMES = {
+  'dark-1': {
+    label: 'Dark 1',
+    mode: 'dark',
+    bg: '#161616',
+    gridDot: 'rgba(255, 255, 255, 0.16)',
+    gridLine: 'rgba(255, 255, 255, 0.06)',
+    gridMajorLine: 'rgba(255, 255, 255, 0.13)',
+    eraserTrail: 'rgba(255, 92, 147, 0.6)',
+    selectionStroke: '#38BDF8',
+    selectionFill: 'rgba(56, 189, 248, 0.12)',
+  },
+  'dark-2': {
+    label: 'Dark 2',
+    mode: 'dark',
+    bg: '#181e2a',
+    gridDot: 'rgba(255, 255, 255, 0.18)',
+    gridLine: 'rgba(255, 255, 255, 0.07)',
+    gridMajorLine: 'rgba(255, 255, 255, 0.14)',
+    eraserTrail: 'rgba(255, 92, 147, 0.6)',
+    selectionStroke: '#38BDF8',
+    selectionFill: 'rgba(56, 189, 248, 0.12)',
+  },
+  'light-1': {
+    label: 'Light 1',
+    mode: 'light',
+    bg: '#fbf0ef',
+    gridDot: 'rgba(100, 116, 139, 0.28)',
+    gridLine: 'rgba(100, 116, 139, 0.10)',
+    gridMajorLine: 'rgba(100, 116, 139, 0.20)',
+    eraserTrail: 'rgba(219, 39, 119, 0.55)',
+    selectionStroke: '#0284C7',
+    selectionFill: 'rgba(2, 132, 199, 0.10)',
+  },
+  'light-2': {
+    label: 'Light 2',
+    mode: 'light',
+    bg: '#F5F5F5',
+    gridDot: 'rgba(100, 116, 139, 0.26)',
+    gridLine: 'rgba(100, 116, 139, 0.09)',
+    gridMajorLine: 'rgba(100, 116, 139, 0.18)',
+    eraserTrail: 'rgba(219, 39, 119, 0.55)',
+    selectionStroke: '#0284C7',
+    selectionFill: 'rgba(2, 132, 199, 0.10)',
+  },
+};
+
+const ADAPTIVE_PALETTE = [
+  { id: 'ink', name: 'White / Black', dark: '#f2f2f2', light: '#101011', key: '1' },
+  { id: 'yellow', name: 'Yellow', dark: '#ffc034', light: '#ffc034', key: '2' },
+  { id: 'green', name: 'Green', dark: '#40c057', light: '#40c057', key: '3' },
+  { id: 'pink', name: 'Coral Pink', dark: '#ff8787', light: '#ff8787', key: '4' },
+  { id: 'red', name: 'Red', dark: '#e03131', light: '#e03131', key: '5' },
+];
+
+const PEN_SIZES = [
+  { id: 's', label: 'S (4px)', value: 4, text: 'S' },
+  { id: 'm', label: 'M (6px)', value: 6, text: 'M' },
+  { id: 'l', label: 'L (10px)', value: 10, text: 'L' },
+];
+
+const DASH_STYLES = [
+  { id: 'draw', label: 'Draw (Natural)' },
+  { id: 'dashed', label: 'Dashed' },
+  { id: 'dotted', label: 'Dotted' },
+  { id: 'solid', label: 'Solid' },
+];
+
+const FILL_MODES = [
+  { id: 'none', label: 'None' },
+  { id: 'semi', label: 'Semi' },
+  { id: 'solid', label: 'Solid' },
+  { id: 'pattern', label: 'Hatch' },
+];
+
+function isDarkTheme(themeId) {
+  return (CANVAS_THEMES[themeId]?.mode || 'dark') === 'dark';
+}
+
+function getAdaptiveColor(colorId, themeId) {
+  const entry =
+    ADAPTIVE_PALETTE.find((c) => c.id === colorId) || ADAPTIVE_PALETTE[0];
+  return isDarkTheme(themeId) ? entry.dark : entry.light;
+}
+
+function makeId() {
+  return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+// ============================================================================
+// 2. GEOMETRY, AABB, HIT TESTING, TRANSFORMS & HOLD-TO-SHAPE RECOGNITION
+// ============================================================================
+
+function computeBounds(item) {
+  if (item.type === 'image') {
+    const cx = item.x + item.w * 0.5;
+    const cy = item.y + item.h * 0.5;
+    const rot = item.rotation || 0;
+    if (Math.abs(rot) < 0.0001) {
+      return {
+        minX: item.x,
+        minY: item.y,
+        maxX: item.x + item.w,
+        maxY: item.y + item.h,
+      };
+    }
+    const cos = Math.cos(rot);
+    const sin = Math.sin(rot);
+    const corners = [
+      { x: item.x, y: item.y },
+      { x: item.x + item.w, y: item.y },
+      { x: item.x + item.w, y: item.y + item.h },
+      { x: item.x, y: item.y + item.h },
+    ];
+    let minX = Infinity,
+      minY = Infinity,
+      maxX = -Infinity,
+      maxY = -Infinity;
+    for (let i = 0; i < corners.length; i++) {
+      const dx = corners[i].x - cx;
+      const dy = corners[i].y - cy;
+      const rx = cx + dx * cos - dy * sin;
+      const ry = cy + dx * sin + dy * cos;
+      if (rx < minX) minX = rx;
+      if (ry < minY) minY = ry;
+      if (rx > maxX) maxX = rx;
+      if (ry > maxY) maxY = ry;
+    }
+    return { minX, minY, maxX, maxY };
+  }
+
+  const pts = item.points || [];
+  if (pts.length === 0) return { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+  let minX = Infinity,
+    minY = Infinity,
+    maxX = -Infinity,
+    maxY = -Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  const pad = Math.max(4, (item.size || 6) * (item.type === 'highlighter' ? 1.8 : 0.8));
+  return {
+    minX: minX - pad,
+    minY: minY - pad,
+    maxX: maxX + pad,
+    maxY: maxY + pad,
+  };
+}
+
+function getCombinedBounds(items) {
+  if (!items || items.length === 0) return null;
+  let minX = Infinity,
+    minY = Infinity,
+    maxX = -Infinity,
+    maxY = -Infinity;
+  for (let i = 0; i < items.length; i++) {
+    const b = items[i].bounds || computeBounds(items[i]);
+    if (b.minX < minX) minX = b.minX;
+    if (b.minY < minY) minY = b.minY;
+    if (b.maxX > maxX) maxX = b.maxX;
+    if (b.maxY > maxY) maxY = b.maxY;
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+function boxesIntersect(a, b) {
+  return (
+    a.minX <= b.maxX &&
+    a.maxX >= b.minX &&
+    a.minY <= b.maxY &&
+    a.maxY >= b.minY
+  );
+}
+
+function distToSegmentSq(px, py, x1, y1, x2, y2) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) return (px - x1) * (px - x1) + (py - y1) * (py - y1);
+  let t = ((px - x1) * dx + (py - y1) * dy) / lenSq;
+  if (t < 0) t = 0;
+  else if (t > 1) t = 1;
+  const projX = x1 + t * dx;
+  const projY = y1 + t * dy;
+  return (px - projX) * (px - projX) + (py - projY) * (py - projY);
+}
+
+function isPointInPolygon(wx, wy, pts) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const xi = pts[i].x,
+      yi = pts[i].y;
+    const xj = pts[j].x,
+      yj = pts[j].y;
+    const intersect =
+      yi > wy !== yj > wy &&
+      wx < ((xj - xi) * (wy - yi)) / (yj - yi + 1e-9) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function isPointNearStroke(wx, wy, item, thresholdWorld) {
+  const b = item.bounds || computeBounds(item);
+  if (
+    wx < b.minX - thresholdWorld ||
+    wx > b.maxX + thresholdWorld ||
+    wy < b.minY - thresholdWorld ||
+    wy > b.maxY + thresholdWorld
+  ) {
+    return false;
+  }
+
+  if (item.type === 'image') {
+    const cx = item.x + item.w * 0.5;
+    const cy = item.y + item.h * 0.5;
+    const rot = -(item.rotation || 0);
+    const cos = Math.cos(rot);
+    const sin = Math.sin(rot);
+    const dx = wx - cx;
+    const dy = wy - cy;
+    const lx = cx + dx * cos - dy * sin;
+    const ly = cy + dx * sin + dy * cos;
+    return (
+      lx >= item.x - thresholdWorld &&
+      lx <= item.x + item.w + thresholdWorld &&
+      ly >= item.y - thresholdWorld &&
+      ly <= item.y + item.h + thresholdWorld
+    );
+  }
+
+  const pts = item.points || [];
+  if (pts.length === 0) return false;
+  const hitRadius =
+    thresholdWorld +
+    (item.size || 6) * (item.type === 'highlighter' ? 1.5 : 0.65);
+  const hitSq = hitRadius * hitRadius;
+
+  if (pts.length === 1) {
+    return (
+      (wx - pts[0].x) * (wx - pts[0].x) + (wy - pts[0].y) * (wy - pts[0].y) <=
+      hitSq
+    );
+  }
+
+  for (let i = 1; i < pts.length; i++) {
+    if (
+      distToSegmentSq(wx, wy, pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y) <=
+      hitSq
+    ) {
+      return true;
+    }
+  }
+
+  if (item.closed && pts.length > 2) {
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    if (distToSegmentSq(wx, wy, last.x, last.y, first.x, first.y) <= hitSq) {
+      return true;
+    }
+  }
+
+  if (item.fill && item.fill !== 'none' && pts.length > 2) {
+    if (isPointInPolygon(wx, wy, pts)) return true;
+  }
+
+  return false;
+}
+
+function translateItem(item, dx, dy) {
+  if (item.type === 'image') {
+    const moved = { ...item, x: item.x + dx, y: item.y + dy };
+    moved.bounds = computeBounds(moved);
+    return moved;
+  }
+  const movedPts = item.points.map((p) => ({ ...p, x: p.x + dx, y: p.y + dy }));
+  const moved = { ...item, points: movedPts };
+  moved.bounds = computeBounds(moved);
+  return moved;
+}
+
+function scaleItem(item, anchorX, anchorY, sx, sy) {
+  if (item.type === 'image') {
+    const cx = item.x + item.w * 0.5;
+    const cy = item.y + item.h * 0.5;
+    const newCx = anchorX + (cx - anchorX) * sx;
+    const newCy = anchorY + (cy - anchorY) * sy;
+    const newW = Math.max(20, item.w * Math.abs(sx));
+    const newH = Math.max(20, item.h * Math.abs(sy));
+    const scaled = {
+      ...item,
+      x: newCx - newW * 0.5,
+      y: newCy - newH * 0.5,
+      w: newW,
+      h: newH,
+    };
+    scaled.bounds = computeBounds(scaled);
+    return scaled;
+  }
+  const scaledPts = item.points.map((p) => ({
+    ...p,
+    x: anchorX + (p.x - anchorX) * sx,
+    y: anchorY + (p.y - anchorY) * sy,
+  }));
+  const scaled = { ...item, points: scaledPts };
+  scaled.bounds = computeBounds(scaled);
+  return scaled;
+}
+
+function rotateItem(item, pivotX, pivotY, deltaAngle) {
+  const cos = Math.cos(deltaAngle);
+  const sin = Math.sin(deltaAngle);
+  if (item.type === 'image') {
+    const cx = item.x + item.w * 0.5;
+    const cy = item.y + item.h * 0.5;
+    const dx = cx - pivotX;
+    const dy = cy - pivotY;
+    const newCx = pivotX + dx * cos - dy * sin;
+    const newCy = pivotY + dx * sin + dy * cos;
+    const rotated = {
+      ...item,
+      x: newCx - item.w * 0.5,
+      y: newCy - item.h * 0.5,
+      rotation: (item.rotation || 0) + deltaAngle,
+    };
+    rotated.bounds = computeBounds(rotated);
+    return rotated;
+  }
+  const rotatedPts = item.points.map((p) => {
+    const dx = p.x - pivotX;
+    const dy = p.y - pivotY;
+    return {
+      ...p,
+      x: pivotX + dx * cos - dy * sin,
+      y: pivotY + dx * sin + dy * cos,
+    };
+  });
+  const rotated = { ...item, points: rotatedPts };
+  rotated.bounds = computeBounds(rotated);
+  return rotated;
+}
+
+function samplePolyline(vertices, stepsPerSegment = 18) {
+  const out = [];
+  for (let i = 0; i < vertices.length - 1; i++) {
+    const a = vertices[i];
+    const b = vertices[i + 1];
+    for (let s = 0; s < stepsPerSegment; s++) {
+      const t = s / stepsPerSegment;
+      out.push({
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        p: 0.56,
+      });
+    }
+  }
+  const last = vertices[vertices.length - 1];
+  out.push({ x: last.x, y: last.y, p: 0.56 });
+  return out;
+}
+
+function rdpSimplify(points, epsilon) {
+  if (points.length <= 2) return points;
+  let maxDistSq = 0;
+  let maxIdx = 0;
+  const first = points[0];
+  const last = points[points.length - 1];
+  for (let i = 1; i < points.length - 1; i++) {
+    const dSq = distToSegmentSq(
+      points[i].x,
+      points[i].y,
+      first.x,
+      first.y,
+      last.x,
+      last.y
+    );
+    if (dSq > maxDistSq) {
+      maxDistSq = dSq;
+      maxIdx = i;
+    }
+  }
+  if (Math.sqrt(maxDistSq) > epsilon) {
+    const left = rdpSimplify(points.slice(0, maxIdx + 1), epsilon);
+    const right = rdpSimplify(points.slice(maxIdx), epsilon);
+    return left.slice(0, -1).concat(right);
+  }
+  return [first, last];
+}
+
+function recognizeHeldShape(points) {
+  if (!points || points.length < 8) return null;
+
+  let minX = Infinity,
+    minY = Infinity,
+    maxX = -Infinity,
+    maxY = -Infinity;
+  let pathLen = 0;
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+    if (i > 0) {
+      pathLen += Math.hypot(p.x - points[i - 1].x, p.y - points[i - 1].y);
+    }
+  }
+
+  const w = maxX - minX;
+  const h = maxY - minY;
+  const diag = Math.hypot(w, h);
+  if (diag < 18 || pathLen < 20) return null;
+
+  const first = points[0];
+  const last = points[points.length - 1];
+  const chord = Math.hypot(last.x - first.x, last.y - first.y);
+
+  // 1. STRAIGHT LINE
+  if (chord > 16 && chord / pathLen > 0.89) {
+    let maxDevSq = 0;
+    for (let i = 1; i < points.length - 1; i++) {
+      const dSq = distToSegmentSq(
+        points[i].x,
+        points[i].y,
+        first.x,
+        first.y,
+        last.x,
+        last.y
+      );
+      if (dSq > maxDevSq) maxDevSq = dSq;
+    }
+    if (Math.sqrt(maxDevSq) < Math.max(10, chord * 0.08)) {
+      let x2 = last.x;
+      let y2 = last.y;
+      const angle = Math.abs(Math.atan2(y2 - first.y, x2 - first.x));
+      const snapRad = (6 * Math.PI) / 180;
+      if (angle < snapRad || Math.abs(angle - Math.PI) < snapRad) {
+        y2 = first.y;
+      } else if (Math.abs(angle - Math.PI / 2) < snapRad) {
+        x2 = first.x;
+      }
+      return {
+        label: 'Line',
+        points: samplePolyline([first, { x: x2, y: y2 }], 28),
+      };
+    }
+  }
+
+  // 1B. ARROW LINE (Shaft drawn from start to tip, followed by arrowhead hook/wings at tip)
+  let tipIdx = 0;
+  let maxDistFromStart = 0;
+  for (let i = 1; i < points.length; i++) {
+    const d = Math.hypot(points[i].x - first.x, points[i].y - first.y);
+    if (d > maxDistFromStart) {
+      maxDistFromStart = d;
+      tipIdx = i;
+    }
+  }
+  if (
+    tipIdx >= 4 &&
+    tipIdx <= points.length - 3 &&
+    maxDistFromStart > 28 &&
+    chord > maxDistFromStart * 0.45
+  ) {
+    const tip = points[tipIdx];
+    let preLen = 0;
+    for (let i = 1; i <= tipIdx; i++) {
+      preLen += Math.hypot(
+        points[i].x - points[i - 1].x,
+        points[i].y - points[i - 1].y
+      );
+    }
+    let postLen = 0;
+    let maxHeadRadius = 0;
+    let goesBackTowardStart = false;
+    const uxRaw = (tip.x - first.x) / maxDistFromStart;
+    const uyRaw = (tip.y - first.y) / maxDistFromStart;
+
+    for (let i = tipIdx + 1; i < points.length; i++) {
+      postLen += Math.hypot(
+        points[i].x - points[i - 1].x,
+        points[i].y - points[i - 1].y
+      );
+      const dTip = Math.hypot(points[i].x - tip.x, points[i].y - tip.y);
+      if (dTip > maxHeadRadius) maxHeadRadius = dTip;
+      const dotBack =
+        (points[i].x - tip.x) * -uxRaw + (points[i].y - tip.y) * -uyRaw;
+      if (dotBack > Math.max(6, maxDistFromStart * 0.05)) {
+        goesBackTowardStart = true;
+      }
+    }
+
+    const shaftStraightness = maxDistFromStart / Math.max(1, preLen);
+    if (
+      shaftStraightness > 0.85 &&
+      goesBackTowardStart &&
+      postLen >= Math.max(12, maxDistFromStart * 0.08) &&
+      maxHeadRadius >= Math.max(8, maxDistFromStart * 0.06) &&
+      maxHeadRadius <= maxDistFromStart * 0.55
+    ) {
+      let tx = tip.x;
+      let ty = tip.y;
+      const angle = Math.abs(Math.atan2(ty - first.y, tx - first.x));
+      const snapRad = (6 * Math.PI) / 180;
+      if (angle < snapRad || Math.abs(angle - Math.PI) < snapRad) {
+        ty = first.y;
+      } else if (Math.abs(angle - Math.PI / 2) < snapRad) {
+        tx = first.x;
+      }
+      const finalLen = Math.hypot(tx - first.x, ty - first.y) || 1;
+      const ux = (tx - first.x) / finalLen;
+      const uy = (ty - first.y) / finalLen;
+      const px = -uy;
+      const py = ux;
+      const headLen = Math.max(
+        14,
+        Math.min(46, Math.max(maxHeadRadius * 0.9, finalLen * 0.16))
+      );
+      const wingSpread = headLen * 0.52;
+      const tipPt = { x: tx, y: ty };
+      const wing1 = {
+        x: tx - ux * headLen + px * wingSpread,
+        y: ty - uy * headLen + py * wingSpread,
+      };
+      const wing2 = {
+        x: tx - ux * headLen - px * wingSpread,
+        y: ty - uy * headLen - py * wingSpread,
+      };
+      return {
+        label: 'Arrow',
+        points: samplePolyline([first, tipPt, wing1, tipPt, wing2], 18),
+      };
+    }
+  }
+
+  // 2. CLOSED SHAPES (Circle, Ellipse, Square, Rectangle, Triangle, Polygon)
+  const isClosed = chord < Math.max(32, diag * 0.28) && pathLen > diag * 1.75;
+  if (isClosed && w > 12 && h > 12) {
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    const rx = w * 0.5;
+    const ry = h * 0.5;
+
+    let radialErrSum = 0;
+    for (let i = 0; i < points.length; i++) {
+      const nx = (points[i].x - cx) / rx;
+      const ny = (points[i].y - cy) / ry;
+      radialErrSum += Math.abs(Math.hypot(nx, ny) - 1);
+    }
+    const meanRadialErr = radialErrSum / points.length;
+
+    const cornerThreshold = Math.min(w, h) * 0.17;
+    const bboxCorners = [
+      { x: minX, y: minY },
+      { x: maxX, y: minY },
+      { x: maxX, y: maxY },
+      { x: minX, y: maxY },
+    ];
+    let cornersHit = 0;
+    for (let c = 0; c < bboxCorners.length; c++) {
+      const bc = bboxCorners[c];
+      for (let i = 0; i < points.length; i++) {
+        if (Math.hypot(points[i].x - bc.x, points[i].y - bc.y) <= cornerThreshold) {
+          cornersHit++;
+          break;
+        }
+      }
+    }
+
+    const simplified = rdpSimplify(points, Math.max(6, diag * 0.068));
+    const verts = simplified.slice();
+    if (
+      verts.length > 2 &&
+      Math.hypot(
+        verts[0].x - verts[verts.length - 1].x,
+        verts[0].y - verts[verts.length - 1].y
+      ) < Math.max(20, diag * 0.22)
+    ) {
+      verts.pop();
+    }
+
+    let rectErrSum = 0;
+    for (let i = 0; i < points.length; i++) {
+      const dEdge = Math.min(
+        Math.abs(points[i].x - minX),
+        Math.abs(points[i].x - maxX),
+        Math.abs(points[i].y - minY),
+        Math.abs(points[i].y - maxY)
+      );
+      rectErrSum += dEdge;
+    }
+    const meanRectErr = rectErrSum / points.length / Math.min(w, h);
+
+    if (
+      meanRadialErr < 0.24 &&
+      (cornersHit <= 1 || (cornersHit === 2 && meanRadialErr < meanRectErr * 1.25))
+    ) {
+      const aspect = w / h;
+      const isCircle = aspect >= 0.76 && aspect <= 1.32;
+      const finalRx = isCircle ? (rx + ry) * 0.5 : rx;
+      const finalRy = isCircle ? (rx + ry) * 0.5 : ry;
+      const circlePts = [];
+      const steps = 72;
+      for (let i = 0; i < steps; i++) {
+        const a = (i / steps) * Math.PI * 2;
+        circlePts.push({
+          x: cx + Math.cos(a) * finalRx,
+          y: cy + Math.sin(a) * finalRy,
+          p: 0.56,
+        });
+      }
+      return {
+        label: isCircle ? 'Circle' : 'Ellipse',
+        points: circlePts,
+        closed: true,
+      };
+    }
+
+    if (verts.length === 3) {
+      return {
+        label: 'Triangle',
+        points: samplePolyline([verts[0], verts[1], verts[2], verts[0]], 20),
+        closed: true,
+      };
+    }
+
+    if (cornersHit >= 3 || (verts.length === 4 && meanRectErr < 0.12)) {
+      const aspect = w / h;
+      const isSquare = aspect >= 0.82 && aspect <= 1.22;
+      let left = minX,
+        right = maxX,
+        top = minY,
+        bottom = maxY;
+      if (isSquare) {
+        const side = (w + h) * 0.5;
+        left = cx - side * 0.5;
+        right = cx + side * 0.5;
+        top = cy - side * 0.5;
+        bottom = cy + side * 0.5;
+      }
+      return {
+        label: isSquare ? 'Square' : 'Rectangle',
+        points: samplePolyline(
+          [
+            { x: left, y: top },
+            { x: right, y: top },
+            { x: right, y: bottom },
+            { x: left, y: bottom },
+            { x: left, y: top },
+          ],
+          18
+        ),
+        closed: true,
+      };
+    }
+
+    if (verts.length >= 3 && verts.length <= 6) {
+      return {
+        label: 'Polygon',
+        points: samplePolyline([...verts, verts[0]], 16),
+        closed: true,
+      };
+    }
+  }
+
+  // 3. OPEN-TOP U-CONTAINER (Top-Left -> Down -> Right -> Up to same top height)
+  if (!isClosed && w > 18 && h > 18) {
+    const startNearTopLeft =
+      first.x - minX < w * 0.3 && first.y - minY < h * 0.35;
+    const endNearTopRight =
+      maxX - last.x < w * 0.3 && last.y - minY < h * 0.35;
+    const similarTopY = Math.abs(first.y - last.y) < h * 0.38;
+    const simpU = rdpSimplify(points, Math.max(8, diag * 0.08));
+    if (
+      startNearTopLeft &&
+      endNearTopRight &&
+      similarTopY &&
+      simpU.length >= 4 &&
+      simpU.length <= 6
+    ) {
+      let hasBottomLeft = false;
+      let hasBottomRight = false;
+      for (let i = 0; i < points.length; i++) {
+        if (points[i].x - minX < w * 0.25 && maxY - points[i].y < h * 0.25) {
+          hasBottomLeft = true;
+        }
+        if (maxX - points[i].x < w * 0.25 && maxY - points[i].y < h * 0.25) {
+          hasBottomRight = true;
+        }
+      }
+      if (hasBottomLeft && hasBottomRight) {
+        const topY = (first.y + last.y) * 0.5;
+        return {
+          label: 'Container',
+          points: samplePolyline(
+            [
+              { x: minX, y: topY },
+              { x: minX, y: maxY },
+              { x: maxX, y: maxY },
+              { x: maxX, y: topY },
+            ],
+            20
+          ),
+        };
+      }
+    }
+  }
+
+  // 4. SMOOTH CURVE (Samsung Notes style curve following drawn profile)
+  if (!isClosed && chord > 14) {
+    const ctrlPts = rdpSimplify(points, Math.max(10, diag * 0.075));
+    if (ctrlPts.length >= 3 && ctrlPts.length <= 8) {
+      const smoothPts = [];
+      const totalSamples = 48;
+      // Catmull-Rom spline through control points
+      const padded = [ctrlPts[0], ...ctrlPts, ctrlPts[ctrlPts.length - 1]];
+      const segs = padded.length - 3;
+      for (let s = 0; s < segs; s++) {
+        const p0 = padded[s];
+        const p1 = padded[s + 1];
+        const p2 = padded[s + 2];
+        const p3 = padded[s + 3];
+        const subSteps = Math.max(6, Math.round(totalSamples / segs));
+        for (let k = 0; k < subSteps; k++) {
+          const t = k / subSteps;
+          const t2 = t * t;
+          const t3 = t2 * t;
+          const x =
+            0.5 *
+            (2 * p1.x +
+              (-p0.x + p2.x) * t +
+              (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 +
+              (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * t3);
+          const y =
+            0.5 *
+            (2 * p1.y +
+              (-p0.y + p2.y) * t +
+              (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * t2 +
+              (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3);
+          smoothPts.push({ x, y, p: 0.55 });
+        }
+      }
+      smoothPts.push({ x: last.x, y: last.y, p: 0.55 });
+      return {
+        label: 'Curve',
+        points: smoothPts,
+      };
+    }
+  }
+
+  return null;
+}
+
+// ============================================================================
+// 3. CANVAS RENDERING HELPERS (NATURAL INK, FILLS, DASHES, IMAGES, PDF EXPORT)
+// ============================================================================
+
+const hatchPatternCache = new Map();
+
+function getHatchPattern(ctx, colorHex) {
+  if (hatchPatternCache.has(colorHex)) return hatchPatternCache.get(colorHex);
+  const pCanvas = document.createElement('canvas');
+  pCanvas.width = 14;
+  pCanvas.height = 14;
+  const pCtx = pCanvas.getContext('2d');
+  pCtx.strokeStyle = colorHex;
+  pCtx.globalAlpha = 0.36;
+  pCtx.lineWidth = 1.6;
+  pCtx.beginPath();
+  pCtx.moveTo(-2, 14);
+  pCtx.lineTo(14, -2);
+  pCtx.moveTo(0, 16);
+  pCtx.lineTo(16, 0);
+  pCtx.stroke();
+  const pattern = ctx.createPattern(pCanvas, 'repeat');
+  hatchPatternCache.set(colorHex, pattern);
+  return pattern;
+}
+
+function buildNaturalRibbon(pts, baseSize) {
+  const n = pts.length;
+  if (n < 2) return null;
+  const left = [];
+  const right = [];
+
+  for (let i = 0; i < n; i++) {
+    const curr = pts[i];
+    const prev = pts[Math.max(0, i - 1)];
+    const next = pts[Math.min(n - 1, i + 1)];
+    let dx = next.x - prev.x;
+    let dy = next.y - prev.y;
+    const len = Math.hypot(dx, dy) || 1;
+    dx /= len;
+    dy /= len;
+
+    const nx = -dy;
+    const ny = dx;
+
+    // Velocity & pressure based natural thickness
+    const segDist = i > 0 ? Math.hypot(curr.x - prev.x, curr.y - prev.y) : 0;
+    const velFactor = Math.max(0.68, Math.min(1.18, 1.12 - segDist * 0.012));
+    const pressure = typeof curr.p === 'number' ? curr.p : 0.55;
+    const pressFactor = 0.65 + pressure * 0.72;
+
+    // Smooth taper at start and end
+    let taper = 1;
+    const taperLen = Math.min(6, Math.floor(n / 3));
+    if (taperLen > 0) {
+      if (i < taperLen) taper = 0.35 + 0.65 * (i / taperLen);
+      else if (i > n - 1 - taperLen)
+        taper = 0.35 + 0.65 * ((n - 1 - i) / taperLen);
+    }
+
+    const r = Math.max(0.8, baseSize * 0.5 * velFactor * pressFactor * taper);
+    left.push({ x: curr.x + nx * r, y: curr.y + ny * r });
+    right.push({ x: curr.x - nx * r, y: curr.y - ny * r });
+  }
+  return { left, right };
+}
+
+function drawStroke(ctx, item, themeId, imageCache) {
+  if (item.type === 'image') {
+    const img = imageCache?.get(item.id);
+    ctx.save();
+    const cx = item.x + item.w * 0.5;
+    const cy = item.y + item.h * 0.5;
+    ctx.translate(cx, cy);
+    if (item.rotation) ctx.rotate(item.rotation);
+    if (img && img.complete && img.naturalWidth > 0) {
+      ctx.drawImage(img, -item.w * 0.5, -item.h * 0.5, item.w, item.h);
+    } else {
+      ctx.fillStyle = isDarkTheme(themeId)
+        ? 'rgba(255,255,255,0.08)'
+        : 'rgba(15,23,42,0.08)';
+      ctx.fillRect(-item.w * 0.5, -item.h * 0.5, item.w, item.h);
+    }
+    ctx.restore();
+    return;
+  }
+
+  const pts = item.points;
+  if (!pts || pts.length === 0) return;
+
+  const colorHex = getAdaptiveColor(item.colorId, themeId);
+  const isHighlighter = item.type === 'highlighter';
+  const baseSize = isHighlighter ? (item.size || 6) * 3.1 : item.size || 6;
+  const dash = item.dash || 'solid';
+  const fill = item.fill || 'none';
+  const isClosed = Boolean(item.closed);
+
+  ctx.save();
+  ctx.globalAlpha = isHighlighter ? 0.34 : 1;
+  ctx.strokeStyle = colorHex;
+  ctx.fillStyle = colorHex;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  // 1. Optional Fill inside stroke path
+  if (!isHighlighter && fill !== 'none' && pts.length > 2) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) {
+      ctx.lineTo(pts[i].x, pts[i].y);
+    }
+    ctx.closePath();
+
+    if (fill === 'semi') {
+      ctx.globalAlpha = 0.22;
+      ctx.fillStyle = colorHex;
+      ctx.fill();
+    } else if (fill === 'solid') {
+      ctx.globalAlpha = 0.92;
+      ctx.fillStyle = colorHex;
+      ctx.fill();
+    } else if (fill === 'pattern') {
+      ctx.globalAlpha = 1;
+      const pat = getHatchPattern(ctx, colorHex);
+      if (pat) {
+        ctx.fillStyle = pat;
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  // 2. Single-dot stroke
+  if (pts.length === 1) {
+    ctx.beginPath();
+    ctx.arc(pts[0].x, pts[0].y, baseSize * 0.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    return;
+  }
+
+  // 3. Natural variable-width ribbon for 'draw' mode (non-closed, non-highlighter)
+  if (!isHighlighter && dash === 'draw' && !isClosed && pts.length >= 3) {
+    const ribbon = buildNaturalRibbon(pts, baseSize);
+    if (ribbon) {
+      const { left, right } = ribbon;
+      ctx.beginPath();
+      ctx.moveTo(left[0].x, left[0].y);
+      for (let i = 1; i < left.length - 1; i++) {
+        const mx = (left[i].x + left[i + 1].x) * 0.5;
+        const my = (left[i].y + left[i + 1].y) * 0.5;
+        ctx.quadraticCurveTo(left[i].x, left[i].y, mx, my);
+      }
+      const lastL = left[left.length - 1];
+      ctx.lineTo(lastL.x, lastL.y);
+      const lastR = right[right.length - 1];
+      ctx.lineTo(lastR.x, lastR.y);
+      for (let i = right.length - 2; i > 0; i--) {
+        const mx = (right[i].x + right[i - 1].x) * 0.5;
+        const my = (right[i].y + right[i - 1].y) * 0.5;
+        ctx.quadraticCurveTo(right[i].x, right[i].y, mx, my);
+      }
+      ctx.lineTo(right[0].x, right[0].y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+      return;
+    }
+  }
+
+  // 4. Standard path stroke (Solid, Dashed, Dotted, Highlighter, or Closed Shapes)
+  ctx.lineWidth = baseSize;
+  if (!isHighlighter) {
+    if (dash === 'dashed') {
+      ctx.setLineDash([baseSize * 2.6, baseSize * 2.1]);
+    } else if (dash === 'dotted') {
+      ctx.setLineDash([0.1, baseSize * 2.0]);
+    } else {
+      ctx.setLineDash([]);
+    }
+  }
+
+  ctx.beginPath();
+  if (isClosed && pts.length > 2) {
+    const mid0x = (pts[pts.length - 1].x + pts[0].x) * 0.5;
+    const mid0y = (pts[pts.length - 1].y + pts[0].y) * 0.5;
+    ctx.moveTo(mid0x, mid0y);
+    for (let i = 0; i < pts.length; i++) {
+      const next = pts[(i + 1) % pts.length];
+      const mx = (pts[i].x + next.x) * 0.5;
+      const my = (pts[i].y + next.y) * 0.5;
+      ctx.quadraticCurveTo(pts[i].x, pts[i].y, mx, my);
+    }
+    ctx.closePath();
+  } else {
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length - 1; i++) {
+      const mx = (pts[i].x + pts[i + 1].x) * 0.5;
+      const my = (pts[i].y + pts[i + 1].y) * 0.5;
+      ctx.quadraticCurveTo(pts[i].x, pts[i].y, mx, my);
+    }
+    const last = pts[pts.length - 1];
+    ctx.lineTo(last.x, last.y);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawGrid(ctx, cam, width, height, gridMode, themeObj) {
+  if (gridMode === 'none') return;
+  const baseStep = 32;
+  let step = baseStep;
+  while (step * cam.zoom < 14) step *= 2;
+  while (step * cam.zoom > 84) step /= 2;
+
+  const worldLeft = -cam.x / cam.zoom;
+  const worldTop = -cam.y / cam.zoom;
+  const worldRight = worldLeft + width / cam.zoom;
+  const worldBottom = worldTop + height / cam.zoom;
+
+  const startX = Math.floor(worldLeft / step) * step;
+  const startY = Math.floor(worldTop / step) * step;
+
+  ctx.save();
+  if (gridMode === 'dots') {
+    ctx.fillStyle = themeObj.gridDot;
+    const r = Math.max(1, Math.min(2, cam.zoom * 1.15));
+    for (let wx = startX; wx <= worldRight; wx += step) {
+      const sx = wx * cam.zoom + cam.x;
+      for (let wy = startY; wy <= worldBottom; wy += step) {
+        const sy = wy * cam.zoom + cam.y;
+        ctx.fillRect(sx - r * 0.5, sy - r * 0.5, r, r);
+      }
+    }
+  } else if (gridMode === 'lines') {
+    const majorStep = step * 4;
+    ctx.lineWidth = 1;
+    for (let wx = startX; wx <= worldRight; wx += step) {
+      const sx = Math.round(wx * cam.zoom + cam.x) + 0.5;
+      const isMajor = Math.abs(wx % majorStep) < 0.001;
+      ctx.strokeStyle = isMajor ? themeObj.gridMajorLine : themeObj.gridLine;
+      ctx.beginPath();
+      ctx.moveTo(sx, 0);
+      ctx.lineTo(sx, height);
+      ctx.stroke();
+    }
+    for (let wy = startY; wy <= worldBottom; wy += step) {
+      const sy = Math.round(wy * cam.zoom + cam.y) + 0.5;
+      const isMajor = Math.abs(wy % majorStep) < 0.001;
+      ctx.strokeStyle = isMajor ? themeObj.gridMajorLine : themeObj.gridLine;
+      ctx.beginPath();
+      ctx.moveTo(0, sy);
+      ctx.lineTo(width, sy);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+// Pure-JS Zero-Dependency Single-Page PDF Generator from JPEG DataURL
+function buildPdfFromJpeg(jpegDataUrl, imgWidth, imgHeight) {
+  const base64 = jpegDataUrl.split(',')[1];
+  const binStr = atob(base64);
+  const imgBytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) imgBytes[i] = binStr.charCodeAt(i);
+
+  const pageW = Math.max(300, Math.round(imgWidth * 0.75));
+  const pageH = Math.max(200, Math.round(imgHeight * 0.75));
+
+  const encoder = new TextEncoder();
+  const chunks = [];
+  const offsets = [0];
+  let byteLen = 0;
+
+  const pushStr = (s) => {
+    const bytes = encoder.encode(s);
+    chunks.push(bytes);
+    byteLen += bytes.length;
+  };
+  const pushBytes = (b) => {
+    chunks.push(b);
+    byteLen += b.length;
+  };
+
+  pushStr('%PDF-1.4\n%\xFF\xFF\xFF\xFF\n');
+
+  offsets.push(byteLen);
+  pushStr('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+
+  offsets.push(byteLen);
+  pushStr('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n');
+
+  offsets.push(byteLen);
+  pushStr(
+    `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW} ${pageH}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n`
+  );
+
+  offsets.push(byteLen);
+  pushStr(
+    `4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${imgWidth} /Height ${imgHeight} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${imgBytes.length} >>\nstream\n`
+  );
+  pushBytes(imgBytes);
+  pushStr('\nendstream\nendobj\n');
+
+  const contentStream = `q\n${pageW} 0 0 ${pageH} 0 0 cm\n/Im0 Do\nQ\n`;
+  offsets.push(byteLen);
+  pushStr(
+    `5 0 obj\n<< /Length ${contentStream.length} >>\nstream\n${contentStream}endstream\nendobj\n`
+  );
+
+  const xrefStart = byteLen;
+  pushStr(`xref\n0 ${offsets.length}\n0000000000 65535 f \n`);
+  for (let i = 1; i < offsets.length; i++) {
+    pushStr(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`);
+  }
+  pushStr(
+    `trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`
+  );
+
+  return new Blob(chunks, { type: 'application/pdf' });
+}
+
+// ============================================================================
+// 4. PROXIMITY MACOS LIQUID SPRING DOCK (4-EDGE POSITIONING) & BESPOKE ICONS
+// ============================================================================
+
+const DockSpringContext = createContext(null);
+
+function MacDock({ children, isDark, uiDropShadow, position = 'top' }) {
+  const containerRef = useRef(null);
+  const itemsMapRef = useRef(new Map());
+  const pointerRef = useRef({ x: -9999, y: -9999, active: false });
+  const rafRef = useRef(null);
+  const [isTouchOrCompact, setIsTouchOrCompact] = useState(false);
+
+  const isVertical = position === 'left' || position === 'right';
+
+  useEffect(() => {
+    const checkEnv = () => {
+      const coarse =
+        typeof window !== 'undefined' &&
+        window.matchMedia('(pointer: coarse)').matches;
+      const compact =
+        typeof window !== 'undefined' &&
+        (isVertical ? window.innerHeight < 760 : window.innerWidth < 920);
+      setIsTouchOrCompact(coarse || compact);
+    };
+    checkEnv();
+    window.addEventListener('resize', checkEnv);
+    return () => window.removeEventListener('resize', checkEnv);
+  }, [isVertical]);
+
+  const registerItem = useCallback((id, el, baseWidth, baseHeight) => {
+    if (!el) {
+      itemsMapRef.current.delete(id);
+      return;
+    }
+    const existing = itemsMapRef.current.get(id);
+    itemsMapRef.current.set(id, {
+      el,
+      baseW: baseWidth,
+      baseH: baseHeight,
+      scale: existing ? existing.scale : 1,
+      vel: existing ? existing.vel : 0,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (isTouchOrCompact) {
+      itemsMapRef.current.forEach((item) => {
+        item.scale = 1;
+        item.vel = 0;
+        item.el.style.width = `${item.baseW}px`;
+        item.el.style.height = `${item.baseH}px`;
+        item.el.style.marginLeft = isVertical ? '0px' : '2px';
+        item.el.style.marginRight = isVertical ? '0px' : '2px';
+        item.el.style.marginTop = isVertical ? '2px' : '0px';
+        item.el.style.marginBottom = isVertical ? '2px' : '0px';
+      });
+      return;
+    }
+
+    const STIFFNESS = 350;
+    const DAMPING = 28;
+    const MASS = 0.5;
+    const RADIUS_MAIN = 150;
+    const PROXIMITY_CROSS = 125;
+    const MAX_SCALE = 2.15;
+
+    let lastTime = performance.now();
+
+    const step = (now) => {
+      rafRef.current = requestAnimationFrame(step);
+      const dt = Math.min(0.032, (now - lastTime) / 1000);
+      lastTime = now;
+
+      const { x: px, y: py, active } = pointerRef.current;
+      let crossDist = 9999;
+      if (active) {
+        if (position === 'top') crossDist = py;
+        else if (position === 'bottom') crossDist = window.innerHeight - py;
+        else if (position === 'left') crossDist = px;
+        else if (position === 'right') crossDist = window.innerWidth - px;
+      }
+
+      const crossFactor =
+        active && crossDist >= 0 && crossDist <= PROXIMITY_CROSS
+          ? Math.cos(
+              ((Math.max(0, crossDist - 24) / (PROXIMITY_CROSS - 24)) *
+                Math.PI) /
+                2
+            )
+          : 0;
+      const clampedCross = Math.max(0, Math.min(1, crossFactor));
+
+      itemsMapRef.current.forEach((item) => {
+        let targetScale = 1;
+        if (clampedCross > 0.005) {
+          const rect = item.el.getBoundingClientRect();
+          const distMain = isVertical
+            ? Math.abs(py - (rect.top + rect.height * 0.5))
+            : Math.abs(px - (rect.left + rect.width * 0.5));
+          if (distMain < RADIUS_MAIN) {
+            const bell = 0.5 * (1 + Math.cos((distMain / RADIUS_MAIN) * Math.PI));
+            targetScale = 1 + (MAX_SCALE - 1) * bell * clampedCross;
+          }
+        }
+
+        const force = -STIFFNESS * (item.scale - targetScale);
+        const dampingForce = -DAMPING * item.vel;
+        const accel = (force + dampingForce) / MASS;
+        item.vel += accel * dt;
+        item.scale += item.vel * dt;
+
+        if (
+          Math.abs(item.scale - targetScale) < 0.001 &&
+          Math.abs(item.vel) < 0.001
+        ) {
+          item.scale = targetScale;
+          item.vel = 0;
+        }
+
+        const s = Math.max(1, item.scale);
+        item.el.style.width = `${(item.baseW * s).toFixed(2)}px`;
+        item.el.style.height = `${(item.baseH * s).toFixed(2)}px`;
+        const extraMargin = Number(((s - 1) * 4).toFixed(2));
+        if (isVertical) {
+          item.el.style.marginTop = `${2 + extraMargin}px`;
+          item.el.style.marginBottom = `${2 + extraMargin}px`;
+          item.el.style.marginLeft = '0px';
+          item.el.style.marginRight = '0px';
+        } else {
+          item.el.style.marginLeft = `${2 + extraMargin}px`;
+          item.el.style.marginRight = `${2 + extraMargin}px`;
+          item.el.style.marginTop = '0px';
+          item.el.style.marginBottom = '0px';
+        }
+      });
+    };
+
+    const onPointerMove = (e) => {
+      if (e.pointerType === 'touch') return;
+      pointerRef.current = { x: e.clientX, y: e.clientY, active: true };
+    };
+    const onPointerLeave = () => {
+      pointerRef.current.active = false;
+    };
+
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    document.addEventListener('mouseleave', onPointerLeave);
+    rafRef.current = requestAnimationFrame(step);
+
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      document.removeEventListener('mouseleave', onPointerLeave);
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    };
+  }, [isTouchOrCompact, position, isVertical]);
+
+  const outerPosClass =
+    position === 'top'
+      ? 'fixed top-2 left-0 right-0 z-30 flex justify-center pointer-events-none px-2'
+      : position === 'bottom'
+      ? 'fixed bottom-2 left-0 right-0 z-30 flex justify-center pointer-events-none px-2'
+      : position === 'right'
+      ? 'fixed right-2 top-0 bottom-0 z-30 flex items-center pointer-events-none py-2'
+      : 'fixed left-2 top-0 bottom-0 z-30 flex items-center pointer-events-none py-2';
+
+  const innerLayoutClass = isVertical
+    ? `pointer-events-auto flex flex-col flex-nowrap py-2 px-1 ${
+        position === 'right' ? 'items-end' : 'items-start'
+      } ${
+        isTouchOrCompact
+          ? 'overflow-y-auto max-h-full gap-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden'
+          : 'overflow-visible'
+      }`
+    : `pointer-events-auto flex flex-row flex-nowrap py-1 px-2 ${
+        position === 'bottom' ? 'items-end' : 'items-start'
+      } ${
+        isTouchOrCompact
+          ? 'overflow-x-auto max-w-full gap-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden'
+          : 'overflow-visible'
+      }`;
+
+  return (
+    <DockSpringContext.Provider
+      value={{ registerItem, isTouchOrCompact, position, isVertical }}
+    >
+      <div ref={containerRef} className={outerPosClass}>
+        <div className={innerLayoutClass} style={{ filter: uiDropShadow }}>
+          {children}
+        </div>
+      </div>
+    </DockSpringContext.Provider>
+  );
+}
+
+function MacDockItem({
+  id,
+  onClick,
+  active = false,
+  disabled = false,
+  label,
+  shortcut,
+  isDark,
+  iconColor,
+  accentDotColor,
+  baseWidth = 26,
+  baseHeight = 26,
+  children,
+}) {
+  const dock = useContext(DockSpringContext);
+  const btnRef = useRef(null);
+  const [hovered, setHovered] = useState(false);
+
+  const pos = dock?.position || 'top';
+  const isVertical = dock?.isVertical || false;
+  const w = dock?.isTouchOrCompact ? Math.max(32, baseWidth) : baseWidth;
+  const h = dock?.isTouchOrCompact ? Math.max(32, baseHeight) : baseHeight;
+
+  useEffect(() => {
+    if (dock && btnRef.current) {
+      dock.registerItem(id, btnRef.current, w, h);
+    }
+    return () => {
+      if (dock) dock.registerItem(id, null, w, h);
+    };
+  }, [dock, id, w, h]);
+
+  const resolvedColor =
+    iconColor || (isDark ? 'rgba(255,255,255,0.88)' : 'rgba(15,23,42,0.85)');
+  const dotColor = accentDotColor || resolvedColor;
+
+  const transformOrigin =
+    pos === 'top'
+      ? 'top center'
+      : pos === 'bottom'
+      ? 'bottom center'
+      : pos === 'right'
+      ? 'right center'
+      : 'left center';
+
+  const dotPosClass =
+    pos === 'top'
+      ? '-bottom-1.5 left-1/2 -translate-x-1/2'
+      : pos === 'bottom'
+      ? '-top-1.5 left-1/2 -translate-x-1/2'
+      : pos === 'right'
+      ? '-left-1.5 top-1/2 -translate-y-1/2'
+      : '-right-1.5 top-1/2 -translate-y-1/2';
+
+  const tooltipPosClass =
+    pos === 'top'
+      ? 'top-full mt-2.5 left-1/2 -translate-x-1/2'
+      : pos === 'bottom'
+      ? 'bottom-full mb-2.5 left-1/2 -translate-x-1/2'
+      : pos === 'right'
+      ? 'right-full mr-2.5 top-1/2 -translate-y-1/2'
+      : 'left-full ml-2.5 top-1/2 -translate-y-1/2';
+
+  return (
+    <button
+      ref={btnRef}
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      aria-label={label}
+      className={`relative shrink-0 flex items-center justify-center bg-transparent border-0 outline-none select-none ${
+        disabled ? 'opacity-30 cursor-not-allowed' : 'cursor-pointer'
+      }`}
+      style={{
+        width: `${w}px`,
+        height: `${h}px`,
+        marginLeft: isVertical ? '0px' : '2px',
+        marginRight: isVertical ? '0px' : '2px',
+        marginTop: isVertical ? '2px' : '0px',
+        marginBottom: isVertical ? '2px' : '0px',
+        color: resolvedColor,
+        transformOrigin,
+        filter:
+          active || hovered
+            ? `drop-shadow(0 0 6px ${resolvedColor}66)`
+            : 'none',
+      }}
+    >
+      <span className="w-[78%] h-[78%] flex items-center justify-center pointer-events-none">
+        {children}
+      </span>
+
+      {active && (
+        <span
+          className={`absolute ${dotPosClass} w-1 h-1 rounded-full pointer-events-none`}
+          style={{
+            backgroundColor: dotColor,
+            boxShadow: `0 0 6px ${dotColor}`,
+          }}
+        />
+      )}
+
+      {hovered && label && !dock?.isTouchOrCompact && (
+        <span
+          className={`pointer-events-none absolute ${tooltipPosClass} whitespace-nowrap px-2 py-0.5 rounded text-[11px] font-medium tracking-wide z-50 ${
+            isDark
+              ? 'bg-neutral-900/90 text-white'
+              : 'bg-white/95 text-slate-900'
+          }`}
+          style={{
+            boxShadow: isDark
+              ? '0 4px 12px rgba(0,0,0,0.45)'
+              : '0 4px 12px rgba(15,23,42,0.14)',
+          }}
+        >
+          {label}
+          {shortcut ? (
+            <span className="ml-1.5 opacity-60 text-[10px]">{shortcut}</span>
+          ) : null}
+        </span>
+      )}
+    </button>
+  );
+}
+
+const Icons = {
+  select: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <path d="M5 3l14 9-6.5 1.5L9.5 20 5 3z" />
+    </svg>
+  ),
+  hand: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <path d="M18 11V6a2 2 0 0 0-4 0v4" />
+      <path d="M14 10V4a2 2 0 0 0-4 0v6" />
+      <path d="M10 10.5V6a2 2 0 0 0-4 0v8" />
+      <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" />
+    </svg>
+  ),
+  draw: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <path d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+      <path d="M15 5l4 4" />
+    </svg>
+  ),
+  highlighter: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <path d="M9 11l-6 6v3h9l3-3" />
+      <path d="M22 12l-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4" />
+    </svg>
+  ),
+  eraser: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <path d="M7 21h13" />
+      <path d="M19.5 10.5 13 4a2.12 2.12 0 0 0-3 0L3.5 10.5a2.12 2.12 0 0 0 0 3L9 19h5l5.5-5.5a2.12 2.12 0 0 0 0-3Z" />
+      <path d="M7 11l6 6" />
+    </svg>
+  ),
+  laser: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <circle cx="17" cy="7" r="2.2" fill="currentColor" />
+      <path d="M4 20 15 9" />
+      <path d="M17 2v1.5" />
+      <path d="M22 7h-1.5" />
+      <path d="M20.5 3.5l-1 1" />
+      <path d="M20.5 10.5l-1-1" />
+    </svg>
+  ),
+  dashDraw: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" className="w-full h-full">
+      <path d="M12 4.5c4.6-.4 7.8 3.2 7.5 7.5-.3 4.4-3.7 7.8-7.8 7.4-4.2-.4-7.4-3.6-7.2-7.6.2-4 3.4-7 7.5-7.3Z" strokeWidth="2.4" />
+    </svg>
+  ),
+  dashDashed: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeDasharray="3.8 3.5" className="w-full h-full">
+      <circle cx="12" cy="12" r="7.5" />
+    </svg>
+  ),
+  dashDotted: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeDasharray="0.2 3.8" className="w-full h-full">
+      <circle cx="12" cy="12" r="7.5" />
+    </svg>
+  ),
+  dashSolid: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" className="w-full h-full">
+      <circle cx="12" cy="12" r="7.5" />
+    </svg>
+  ),
+  fillNone: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" className="w-full h-full">
+      <rect x="7" y="4.5" width="12" height="12" rx="1.8" opacity="0.55" />
+      <rect x="4.5" y="7.5" width="12" height="12" rx="1.8" />
+    </svg>
+  ),
+  fillSemi: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" className="w-full h-full">
+      <rect x="7" y="4.5" width="12" height="12" rx="1.8" opacity="0.55" />
+      <rect x="4.5" y="7.5" width="12" height="12" rx="1.8" fill="currentColor" fillOpacity="0.32" />
+    </svg>
+  ),
+  fillSolid: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" className="w-full h-full">
+      <rect x="7" y="4.5" width="12" height="12" rx="1.8" opacity="0.55" />
+      <rect x="4.5" y="7.5" width="12" height="12" rx="1.8" fill="currentColor" fillOpacity="0.88" />
+    </svg>
+  ),
+  fillPattern: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" className="w-full h-full">
+      <rect x="7" y="4.5" width="12" height="12" rx="1.8" opacity="0.55" />
+      <rect x="4.5" y="7.5" width="12" height="12" rx="1.8" />
+      <path d="M5.5 14l6-6M7 18.5l8.5-8.5M11.5 18.5l4-4" strokeWidth="1.3" />
+    </svg>
+  ),
+  undo: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <path d="M9 14L4 9l5-5" />
+      <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
+    </svg>
+  ),
+  redo: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <path d="M15 14l5-5-5-5" />
+      <path d="M4 20v-7a4 4 0 0 1 4-4h12" />
+    </svg>
+  ),
+  clear: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <path d="M3 6h18" />
+      <path d="M8 6V4h8v2" />
+      <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+    </svg>
+  ),
+  zoomOut: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <circle cx="11" cy="11" r="7" />
+      <path d="M20 20l-3.5-3.5" />
+      <path d="M8 11h6" />
+    </svg>
+  ),
+  zoomIn: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <circle cx="11" cy="11" r="7" />
+      <path d="M20 20l-3.5-3.5" />
+      <path d="M11 8v6M8 11h6" />
+    </svg>
+  ),
+  zoomFit: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+    </svg>
+  ),
+  grid: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <rect x="3" y="3" width="7" height="7" rx="1" />
+      <rect x="14" y="3" width="7" height="7" rx="1" />
+      <rect x="3" y="14" width="7" height="7" rx="1" />
+      <rect x="14" y="14" width="7" height="7" rx="1" />
+    </svg>
+  ),
+  sun: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+    </svg>
+  ),
+  moon: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+    </svg>
+  ),
+  focus: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+      <circle cx="12" cy="12" r="3" />
+    </svg>
+  ),
+  dockTop: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <rect x="3" y="3" width="18" height="18" rx="2.5" />
+      <path d="M7 7h10" strokeWidth="2.6" />
+    </svg>
+  ),
+  dockRight: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <rect x="3" y="3" width="18" height="18" rx="2.5" />
+      <path d="M17 7v10" strokeWidth="2.6" />
+    </svg>
+  ),
+  dockBottom: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <rect x="3" y="3" width="18" height="18" rx="2.5" />
+      <path d="M7 17h10" strokeWidth="2.6" />
+    </svg>
+  ),
+  dockLeft: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <rect x="3" y="3" width="18" height="18" rx="2.5" />
+      <path d="M7 7v10" strokeWidth="2.6" />
+    </svg>
+  ),
+  importMedia: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <path d="M12 3v12" />
+      <path d="M8 11l4 4 4-4" />
+      <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+    </svg>
+  ),
+  open: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
+    </svg>
+  ),
+  save: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+      <path d="M17 21v-8H7v8" />
+      <path d="M7 3v5h8" />
+    </svg>
+  ),
+  exportPng: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <rect x="3" y="3" width="18" height="18" rx="2.5" />
+      <circle cx="8.5" cy="8.5" r="1.5" />
+      <path d="M21 15l-5-5L5 21" />
+    </svg>
+  ),
+  exportPdf: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="w-full h-full">
+      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+      <path d="M14 2v6h6" />
+      <path d="M8 15h8M8 18h5" />
+    </svg>
+  ),
+};
+
+// ============================================================================
+// 5. MAIN WHITEBOARD APPLICATION
+// ============================================================================
+
+export default function App() {
+  const canvasRef = useRef(null);
+  const fileInputRef = useRef(null);
+  const mediaInputRef = useRef(null);
+  const fileHandleRef = useRef(null);
+
+  // Core UI State
+  const [theme, setTheme] = useState('dark-1');
+  const [tool, setTool] = useState('draw'); // 'select' | 'hand' | 'draw' | 'highlighter' | 'eraser' | 'laser'
+  const [toolColors, setToolColors] = useState({
+    draw: 'ink',
+    highlighter: 'yellow',
+    laser: 'red',
+  });
+  const [strokeSize, setStrokeSize] = useState(4);
+  const [dashStyle, setDashStyle] = useState('solid'); // 'draw' | 'dashed' | 'dotted' | 'solid'
+  const [fillMode, setFillMode] = useState('none'); // 'none' | 'semi' | 'solid' | 'pattern'
+  const [gridMode, setGridMode] = useState('dots'); // 'none' | 'dots' | 'lines'
+  const [dockPosition, setDockPosition] = useState('top'); // 'top' | 'right' | 'bottom' | 'left'
+  const [focusMode, setFocusMode] = useState(false);
+  const [isHidingTransformUI, setIsHidingTransformUI] = useState(false);
+  const [zoomPercent, setZoomPercent] = useState(100);
+  const [canUndo, setCanUndo] = useState(false);
+  const [canRedo, setCanRedo] = useState(false);
+  const [isSpacePressed, setIsSpacePressed] = useState(false);
+  const [toast, setToast] = useState(null);
+
+  const activeColorKey =
+    tool === 'highlighter'
+      ? 'highlighter'
+      : tool === 'laser'
+      ? 'laser'
+      : 'draw';
+  const colorId = toolColors[activeColorKey] || 'ink';
+
+  // Engine Mutable Refs (for 60 FPS rendering with zero React overhead)
+  const cameraRef = useRef({ x: 0, y: 0, zoom: 1 });
+  const strokesRef = useRef([]);
+  const activeStrokeRef = useRef(null);
+  const selectedIdsRef = useRef(new Set());
+  const marqueeRef = useRef(null);
+  const clipboardRef = useRef([]);
+  const pivotRef = useRef(null);
+  const transformStateRef = useRef(null);
+  const dragOriginalStrokesRef = useRef(null);
+
+  const historyRef = useRef({ past: [], future: [] });
+  const eraserTrailRef = useRef([]);
+  const erasedThisDragRef = useRef(false);
+  const preEraseSnapshotRef = useRef(null);
+
+  // Laser Refs
+  const laserStrokesRef = useRef([]); // { id, colorId, points: [{x,y}], createdAt }
+  const activeLaserRef = useRef(null);
+  const laserLastActivityRef = useRef(0);
+  const laserHoverTrailRef = useRef([]); // [{ x, y, t }]
+
+  // Hold-to-Shape Recognition Ref
+  const holdTimerRef = useRef(null);
+  const holdAnchorRef = useRef(null);
+
+  // Panning & Multi-Touch Pinch Refs
+  const isPanningRef = useRef(false);
+  const panStartRef = useRef({ x: 0, y: 0, camX: 0, camY: 0 });
+  const activePointersRef = useRef(new Map());
+  const pinchStateRef = useRef(null);
+
+  // Image Cache & Render Flag
+  const imageCacheRef = useRef(new Map());
+  const needsRenderRef = useRef(true);
+  const toastTimerRef = useRef(null);
+
+  const stateRef = useRef({
+    theme,
+    tool,
+    colorId,
+    toolColors,
+    strokeSize,
+    dashStyle,
+    fillMode,
+    gridMode,
+    dockPosition,
+    isSpacePressed,
+    focusMode,
+  });
+
+  useEffect(() => {
+    stateRef.current = {
+      theme,
+      tool,
+      colorId,
+      toolColors,
+      strokeSize,
+      dashStyle,
+      fillMode,
+      gridMode,
+      dockPosition,
+      isSpacePressed,
+      focusMode,
+    };
+    needsRenderRef.current = true;
+  }, [
+    theme,
+    tool,
+    colorId,
+    toolColors,
+    strokeSize,
+    dashStyle,
+    fillMode,
+    gridMode,
+    dockPosition,
+    isSpacePressed,
+    focusMode,
+  ]);
+
+  const showToast = useCallback((msg) => {
+    setToast(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(null), 1700);
+  }, []);
+
+  const syncFlags = useCallback(() => {
+    setCanUndo(historyRef.current.past.length > 0);
+    setCanRedo(historyRef.current.future.length > 0);
+    setZoomPercent(Math.round(cameraRef.current.zoom * 100));
+  }, []);
+
+  const ensureImageLoaded = useCallback((item) => {
+    if (item.type !== 'image' || !item.src) return;
+    if (imageCacheRef.current.has(item.id)) return;
+    const img = new Image();
+    img.onload = () => {
+      needsRenderRef.current = true;
+    };
+    img.src = item.src;
+    imageCacheRef.current.set(item.id, img);
+  }, []);
+
+  const saveToStorage = useCallback(() => {
+    try {
+      const payload = {
+        version: 3,
+        theme: stateRef.current.theme,
+        gridMode: stateRef.current.gridMode,
+        dockPosition: stateRef.current.dockPosition,
+        camera: cameraRef.current,
+        strokes: strokesRef.current,
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota errors (e.g. very large embedded images)
+    }
+  }, []);
+
+  const commitStrokes = useCallback(
+    (nextStrokes) => {
+      historyRef.current.past.push(strokesRef.current);
+      if (historyRef.current.past.length > 100) historyRef.current.past.shift();
+      historyRef.current.future = [];
+      strokesRef.current = nextStrokes;
+      needsRenderRef.current = true;
+      syncFlags();
+      saveToStorage();
+    },
+    [syncFlags, saveToStorage]
+  );
+
+  // Load persisted state on mount
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed.theme && CANVAS_THEMES[parsed.theme]) {
+          setTheme(parsed.theme);
+        }
+        if (['none', 'dots', 'lines'].includes(parsed.gridMode)) {
+          setGridMode(parsed.gridMode);
+        }
+        if (DOCK_POSITIONS.includes(parsed.dockPosition)) {
+          setDockPosition(parsed.dockPosition);
+        }
+        if (parsed.camera && typeof parsed.camera.zoom === 'number') {
+          cameraRef.current = parsed.camera;
+        }
+        if (Array.isArray(parsed.strokes)) {
+          strokesRef.current = parsed.strokes.map((s) => {
+            const item = { ...s, bounds: computeBounds(s) };
+            ensureImageLoaded(item);
+            return item;
+          });
+        }
+      }
+    } catch {
+      // Fallback to clean canvas
+    }
+    syncFlags();
+    needsRenderRef.current = true;
+  }, [ensureImageLoaded, syncFlags]);
+
+  useEffect(() => {
+    saveToStorage();
+  }, [theme, gridMode, dockPosition, saveToStorage]);
+
+  // --------------------------------------------------------------------------
+  // Coordinate Helpers
+  // --------------------------------------------------------------------------
+  const screenToWorld = useCallback((sx, sy) => {
+    const cam = cameraRef.current;
+    return {
+      x: (sx - cam.x) / cam.zoom,
+      y: (sy - cam.y) / cam.zoom,
+    };
+  }, []);
+
+  // --------------------------------------------------------------------------
+  // Batch Style Updates for Selected Items
+  // --------------------------------------------------------------------------
+  const applyStyleToSelected = useCallback(
+    (patch) => {
+      if (selectedIdsRef.current.size === 0) return;
+      let changed = false;
+      const updated = strokesRef.current.map((s) => {
+        if (!selectedIdsRef.current.has(s.id) || s.type === 'image') return s;
+        changed = true;
+        const next = { ...s, ...patch };
+        next.bounds = computeBounds(next);
+        return next;
+      });
+      if (changed) {
+        commitStrokes(updated);
+      }
+    },
+    [commitStrokes]
+  );
+
+  const handleSelectColor = useCallback(
+    (newColorId) => {
+      const curTool = stateRef.current.tool;
+      const key =
+        curTool === 'highlighter'
+          ? 'highlighter'
+          : curTool === 'laser'
+          ? 'laser'
+          : 'draw';
+      setToolColors((prev) => ({ ...prev, [key]: newColorId }));
+      if (selectedIdsRef.current.size > 0) {
+        applyStyleToSelected({ colorId: newColorId });
+      }
+    },
+    [applyStyleToSelected]
+  );
+
+  const handleSelectSize = useCallback(
+    (newSize) => {
+      setStrokeSize(newSize);
+      if (selectedIdsRef.current.size > 0) {
+        applyStyleToSelected({ size: newSize });
+      }
+    },
+    [applyStyleToSelected]
+  );
+
+  const handleCycleDash = useCallback(() => {
+    const idx = DASH_STYLES.findIndex(
+      (d) => d.id === stateRef.current.dashStyle
+    );
+    const next = DASH_STYLES[(idx + 1) % DASH_STYLES.length].id;
+    setDashStyle(next);
+    if (selectedIdsRef.current.size > 0) {
+      applyStyleToSelected({ dash: next });
+    }
+  }, [applyStyleToSelected]);
+
+  const handleCycleFill = useCallback(() => {
+    const idx = FILL_MODES.findIndex((f) => f.id === stateRef.current.fillMode);
+    const next = FILL_MODES[(idx + 1) % FILL_MODES.length].id;
+    setFillMode(next);
+    if (selectedIdsRef.current.size > 0) {
+      applyStyleToSelected({ fill: next });
+    }
+  }, [applyStyleToSelected]);
+
+  const handleCycleDockPosition = useCallback(() => {
+    const idx = DOCK_POSITIONS.indexOf(stateRef.current.dockPosition);
+    const next = DOCK_POSITIONS[(idx + 1) % DOCK_POSITIONS.length];
+    setDockPosition(next);
+    showToast(`Dock: ${next.charAt(0).toUpperCase() + next.slice(1)}`);
+  }, [showToast]);
+
+  const handleCycleTheme = useCallback(() => {
+    const idx = THEME_ORDER.indexOf(stateRef.current.theme);
+    const next = THEME_ORDER[(idx + 1) % THEME_ORDER.length];
+    setTheme(next);
+    showToast(`Theme: ${CANVAS_THEMES[next].label}`);
+  }, [showToast]);
+
+  // --------------------------------------------------------------------------
+  // History, Zoom & Selection Actions
+  // --------------------------------------------------------------------------
+  const handleUndo = useCallback(() => {
+    if (historyRef.current.past.length === 0) return;
+    const prev = historyRef.current.past.pop();
+    historyRef.current.future.push(strokesRef.current);
+    strokesRef.current = prev;
+    strokesRef.current.forEach(ensureImageLoaded);
+    selectedIdsRef.current.clear();
+    pivotRef.current = null;
+    needsRenderRef.current = true;
+    syncFlags();
+    saveToStorage();
+  }, [ensureImageLoaded, syncFlags, saveToStorage]);
+
+  const handleRedo = useCallback(() => {
+    if (historyRef.current.future.length === 0) return;
+    const next = historyRef.current.future.pop();
+    historyRef.current.past.push(strokesRef.current);
+    strokesRef.current = next;
+    strokesRef.current.forEach(ensureImageLoaded);
+    selectedIdsRef.current.clear();
+    pivotRef.current = null;
+    needsRenderRef.current = true;
+    syncFlags();
+    saveToStorage();
+  }, [ensureImageLoaded, syncFlags, saveToStorage]);
+
+  const handleClearCanvas = useCallback(() => {
+    if (strokesRef.current.length === 0) return;
+    selectedIdsRef.current.clear();
+    pivotRef.current = null;
+    commitStrokes([]);
+    showToast('Canvas Cleared');
+  }, [commitStrokes, showToast]);
+
+  const zoomAtPoint = useCallback(
+    (factor, screenX, screenY) => {
+      const cam = cameraRef.current;
+      const newZoom = Math.max(0.1, Math.min(8, cam.zoom * factor));
+      const worldX = (screenX - cam.x) / cam.zoom;
+      const worldY = (screenY - cam.y) / cam.zoom;
+      cam.x = screenX - worldX * newZoom;
+      cam.y = screenY - worldY * newZoom;
+      cam.zoom = newZoom;
+      needsRenderRef.current = true;
+      syncFlags();
+    },
+    [syncFlags]
+  );
+
+  const handleZoomIn = useCallback(() => {
+    zoomAtPoint(1.2, window.innerWidth * 0.5, window.innerHeight * 0.5);
+  }, [zoomAtPoint]);
+
+  const handleZoomOut = useCallback(() => {
+    zoomAtPoint(1 / 1.2, window.innerWidth * 0.5, window.innerHeight * 0.5);
+  }, [zoomAtPoint]);
+
+  const handleZoomReset = useCallback(() => {
+    const cam = cameraRef.current;
+    const cx = window.innerWidth * 0.5;
+    const cy = window.innerHeight * 0.5;
+    const wx = (cx - cam.x) / cam.zoom;
+    const wy = (cy - cam.y) / cam.zoom;
+    cam.zoom = 1;
+    cam.x = cx - wx;
+    cam.y = cy - wy;
+    needsRenderRef.current = true;
+    syncFlags();
+  }, [syncFlags]);
+
+  const handleZoomFit = useCallback(() => {
+    const bounds = getCombinedBounds(strokesRef.current);
+    if (!bounds) {
+      cameraRef.current = { x: 0, y: 0, zoom: 1 };
+      needsRenderRef.current = true;
+      syncFlags();
+      return;
+    }
+    const pad = 80;
+    const bw = Math.max(10, bounds.maxX - bounds.minX);
+    const bh = Math.max(10, bounds.maxY - bounds.minY);
+    const vw = window.innerWidth - pad * 2;
+    const vh = window.innerHeight - pad * 2;
+    const zoom = Math.max(0.1, Math.min(3, Math.min(vw / bw, vh / bh)));
+    const cx = (bounds.minX + bounds.maxX) * 0.5;
+    const cy = (bounds.minY + bounds.maxY) * 0.5;
+    cameraRef.current = {
+      zoom,
+      x: window.innerWidth * 0.5 - cx * zoom,
+      y: window.innerHeight * 0.5 - cy * zoom,
+    };
+    needsRenderRef.current = true;
+    syncFlags();
+  }, [syncFlags]);
+
+  const handleDeleteSelected = useCallback(() => {
+    if (selectedIdsRef.current.size === 0) return;
+    const next = strokesRef.current.filter(
+      (s) => !selectedIdsRef.current.has(s.id)
+    );
+    selectedIdsRef.current.clear();
+    pivotRef.current = null;
+    commitStrokes(next);
+  }, [commitStrokes]);
+
+  // --------------------------------------------------------------------------
+  // Image Placement & Unified Image / PDF Import
+  // --------------------------------------------------------------------------
+  const addImageToCanvas = useCallback(
+    (dataUrl, naturalW, naturalH, offsetIndex = 0) => {
+      const cam = cameraRef.current;
+      const maxDim = Math.min(window.innerWidth, window.innerHeight) * 0.65;
+      const scale = Math.min(1, maxDim / Math.max(naturalW, naturalH, 1));
+      const w = (naturalW * scale) / cam.zoom;
+      const h = (naturalH * scale) / cam.zoom;
+      const center = screenToWorld(
+        window.innerWidth * 0.5,
+        window.innerHeight * 0.5
+      );
+      const item = {
+        id: makeId(),
+        type: 'image',
+        src: dataUrl,
+        x: center.x - w * 0.5 + offsetIndex * (w * 0.08),
+        y: center.y - h * 0.5 + offsetIndex * (h + 24 / cam.zoom),
+        w,
+        h,
+        rotation: 0,
+      };
+      item.bounds = computeBounds(item);
+      ensureImageLoaded(item);
+      commitStrokes([...strokesRef.current, item]);
+      selectedIdsRef.current = new Set([item.id]);
+      pivotRef.current = null;
+      setTool('select');
+      needsRenderRef.current = true;
+    },
+    [commitStrokes, ensureImageLoaded, screenToWorld]
+  );
+
+  const importImageFile = useCallback(
+    (file) => {
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        const dataUrl = ev.target?.result;
+        if (typeof dataUrl !== 'string') return;
+        const img = new Image();
+        img.onload = () => {
+          addImageToCanvas(dataUrl, img.naturalWidth, img.naturalHeight, 0);
+          showToast('Image Added');
+        };
+        img.src = dataUrl;
+      };
+      reader.readAsDataURL(file);
+    },
+    [addImageToCanvas, showToast]
+  );
+
+  const importPdfFile = useCallback(
+    async (file) => {
+      try {
+        showToast('Importing PDF...');
+        if (!window.pdfjsLib) {
+          await new Promise((resolve, reject) => {
+            const script = document.createElement('script');
+            script.src =
+              'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+            script.onload = resolve;
+            script.onerror = reject;
+            document.head.appendChild(script);
+          });
+          if (window.pdfjsLib) {
+            window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+              'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+          }
+        }
+        const arrayBuf = await file.arrayBuffer();
+        const pdf = await window.pdfjsLib.getDocument({ data: arrayBuf })
+          .promise;
+        const total = Math.min(pdf.numPages, 12);
+        const newItems = [];
+        const cam = cameraRef.current;
+        const center = screenToWorld(
+          window.innerWidth * 0.5,
+          window.innerHeight * 0.5
+        );
+        let curY = center.y - 240 / cam.zoom;
+
+        for (let p = 1; p <= total; p++) {
+          const page = await pdf.getPage(p);
+          const viewport = page.getViewport({ scale: 1.5 });
+          const off = document.createElement('canvas');
+          off.width = viewport.width;
+          off.height = viewport.height;
+          const offCtx = off.getContext('2d');
+          await page.render({ canvasContext: offCtx, viewport }).promise;
+          const dataUrl = off.toDataURL('image/jpeg', 0.88);
+          const w = (viewport.width * 0.55) / cam.zoom;
+          const h = (viewport.height * 0.55) / cam.zoom;
+          const item = {
+            id: makeId(),
+            type: 'image',
+            src: dataUrl,
+            x: center.x - w * 0.5,
+            y: curY,
+            w,
+            h,
+            rotation: 0,
+          };
+          item.bounds = computeBounds(item);
+          ensureImageLoaded(item);
+          newItems.push(item);
+          curY += h + 28 / cam.zoom;
+        }
+        if (newItems.length > 0) {
+          commitStrokes([...strokesRef.current, ...newItems]);
+          showToast(`Imported ${newItems.length} PDF page(s)`);
+        }
+      } catch {
+        showToast('PDF import failed (check offline PDF.js)');
+      }
+    },
+    [commitStrokes, ensureImageLoaded, screenToWorld, showToast]
+  );
+
+  const handleUnifiedMediaChange = useCallback(
+    (e) => {
+      const files = Array.from(e.target.files || []);
+      e.target.value = '';
+      files.forEach((f) => {
+        if (f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')) {
+          importPdfFile(f);
+        } else if (f.type.startsWith('image/')) {
+          importImageFile(f);
+        }
+      });
+    },
+    [importImageFile, importPdfFile]
+  );
+
+  // --------------------------------------------------------------------------
+  // File Save (Overwrite Ctrl+S), Open (Ctrl+O), Export PNG & Export PDF
+  // --------------------------------------------------------------------------
+  const buildBoardJson = useCallback(() => {
+    return JSON.stringify(
+      {
+        version: 3,
+        app: 'TeachingWhiteboard',
+        savedAt: new Date().toISOString(),
+        theme: stateRef.current.theme,
+        gridMode: stateRef.current.gridMode,
+        dockPosition: stateRef.current.dockPosition,
+        camera: cameraRef.current,
+        strokes: strokesRef.current,
+      },
+      null,
+      2
+    );
+  }, []);
+
+  const handleSaveBoard = useCallback(async () => {
+    const json = buildBoardJson();
+    try {
+      if (window.showSaveFilePicker) {
+        if (!fileHandleRef.current) {
+          fileHandleRef.current = await window.showSaveFilePicker({
+            suggestedName: 'lecture.board.json',
+            types: [
+              {
+                description: 'Whiteboard Project',
+                accept: { 'application/json': ['.json', '.board.json'] },
+              },
+            ],
+          });
+        }
+        const writable = await fileHandleRef.current.createWritable();
+        await writable.write(json);
+        await writable.close();
+        showToast(`Saved: ${fileHandleRef.current.name}`);
+        return;
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      fileHandleRef.current = null;
+    }
+
+    // Fallback browser download
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'lecture.board.json';
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('Board Downloaded');
+  }, [buildBoardJson, showToast]);
+
+  const handleOpenBoardClick = useCallback(async () => {
+    try {
+      if (window.showOpenFilePicker) {
+        const [handle] = await window.showOpenFilePicker({
+          types: [
+            {
+              description: 'Whiteboard Project',
+              accept: { 'application/json': ['.json'] },
+            },
+          ],
+        });
+        fileHandleRef.current = handle;
+        const file = await handle.getFile();
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        if (parsed.theme && CANVAS_THEMES[parsed.theme]) setTheme(parsed.theme);
+        if (parsed.gridMode) setGridMode(parsed.gridMode);
+        if (DOCK_POSITIONS.includes(parsed.dockPosition)) {
+          setDockPosition(parsed.dockPosition);
+        }
+        if (parsed.camera) cameraRef.current = parsed.camera;
+        if (Array.isArray(parsed.strokes)) {
+          const loaded = parsed.strokes.map((s) => {
+            const item = { ...s, bounds: computeBounds(s) };
+            ensureImageLoaded(item);
+            return item;
+          });
+          selectedIdsRef.current.clear();
+          pivotRef.current = null;
+          commitStrokes(loaded);
+          showToast(`Opened: ${handle.name}`);
+        }
+        return;
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+    }
+    fileInputRef.current?.click();
+  }, [commitStrokes, ensureImageLoaded, showToast]);
+
+  const handleFallbackOpenFile = useCallback(
+    (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        try {
+          const parsed = JSON.parse(String(ev.target?.result || '{}'));
+          if (parsed.theme && CANVAS_THEMES[parsed.theme]) setTheme(parsed.theme);
+          if (parsed.gridMode) setGridMode(parsed.gridMode);
+          if (DOCK_POSITIONS.includes(parsed.dockPosition)) {
+            setDockPosition(parsed.dockPosition);
+          }
+          if (parsed.camera) cameraRef.current = parsed.camera;
+          if (Array.isArray(parsed.strokes)) {
+            const loaded = parsed.strokes.map((s) => {
+              const item = { ...s, bounds: computeBounds(s) };
+              ensureImageLoaded(item);
+              return item;
+            });
+            selectedIdsRef.current.clear();
+            pivotRef.current = null;
+            commitStrokes(loaded);
+            showToast(`Opened: ${file.name}`);
+          }
+        } catch {
+          showToast('Invalid board file');
+        }
+      };
+      reader.readAsText(file);
+    },
+    [commitStrokes, ensureImageLoaded, showToast]
+  );
+
+  const renderExportCanvas = useCallback((format = 'png') => {
+    const items = strokesRef.current;
+    const bounds = getCombinedBounds(items);
+    const pad = 48;
+    const exportW = bounds
+      ? Math.max(800, Math.ceil(bounds.maxX - bounds.minX + pad * 2))
+      : window.innerWidth;
+    const exportH = bounds
+      ? Math.max(600, Math.ceil(bounds.maxY - bounds.minY + pad * 2))
+      : window.innerHeight;
+
+    const maxDim = 3200;
+    const scale = Math.min(2, maxDim / Math.max(exportW, exportH));
+    const off = document.createElement('canvas');
+    off.width = Math.round(exportW * scale);
+    off.height = Math.round(exportH * scale);
+    const ctx = off.getContext('2d');
+
+    const themeObj =
+      CANVAS_THEMES[stateRef.current.theme] || CANVAS_THEMES['dark-1'];
+    ctx.fillStyle = themeObj.bg;
+    ctx.fillRect(0, 0, off.width, off.height);
+
+    ctx.save();
+    ctx.scale(scale, scale);
+    if (bounds) {
+      ctx.translate(-bounds.minX + pad, -bounds.minY + pad);
+    }
+
+    // Images first, then highlighters, then ink
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type === 'image') {
+        drawStroke(ctx, items[i], stateRef.current.theme, imageCacheRef.current);
+      }
+    }
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type === 'highlighter') {
+        drawStroke(ctx, items[i], stateRef.current.theme, imageCacheRef.current);
+      }
+    }
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type !== 'image' && items[i].type !== 'highlighter') {
+        drawStroke(ctx, items[i], stateRef.current.theme, imageCacheRef.current);
+      }
+    }
+    ctx.restore();
+    return { canvas: off, format };
+  }, []);
+
+  const handleExportPng = useCallback(() => {
+    const { canvas } = renderExportCanvas('png');
+    const url = canvas.toDataURL('image/png');
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `whiteboard-${Date.now()}.png`;
+    a.click();
+    showToast('Exported PNG');
+  }, [renderExportCanvas, showToast]);
+
+  const handleExportPdf = useCallback(() => {
+    const { canvas } = renderExportCanvas('jpeg');
+    const jpegUrl = canvas.toDataURL('image/jpeg', 0.92);
+    const pdfBlob = buildPdfFromJpeg(jpegUrl, canvas.width, canvas.height);
+    const url = URL.createObjectURL(pdfBlob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `whiteboard-${Date.now()}.pdf`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('Exported PDF');
+  }, [renderExportCanvas, showToast]);
+
+  // --------------------------------------------------------------------------
+  // 60 FPS RENDERING ENGINE LOOP (WITH VIEWPORT CULLING & LASER PHYSICS)
+  // --------------------------------------------------------------------------
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d', { alpha: false });
+
+    const resize = () => {
+      const dpr = window.devicePixelRatio || 1;
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      canvas.style.width = `${w}px`;
+      canvas.style.height = `${h}px`;
+      needsRenderRef.current = true;
+    };
+
+    resize();
+    window.addEventListener('resize', resize);
+    window.addEventListener('orientationchange', resize);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', resize);
+    }
+
+    let rafId = null;
+
+    const renderFrame = () => {
+      rafId = requestAnimationFrame(renderFrame);
+      const now = performance.now();
+
+      // Check if animated overlays (eraser trail, laser strokes, laser hover trail) require a redraw
+      const hasEraserTrail = eraserTrailRef.current.length > 0;
+      const hasLaserStrokes =
+        laserStrokesRef.current.length > 0 || activeLaserRef.current !== null;
+      const hasLaserHover = laserHoverTrailRef.current.length > 0;
+
+      if (
+        !needsRenderRef.current &&
+        !hasEraserTrail &&
+        !hasLaserStrokes &&
+        !hasLaserHover
+      ) {
+        return;
+      }
+      needsRenderRef.current = false;
+
+      const dpr = window.devicePixelRatio || 1;
+      const width = window.innerWidth;
+      const height = window.innerHeight;
+      const cam = cameraRef.current;
+      const curTheme = stateRef.current.theme;
+      const themeObj = CANVAS_THEMES[curTheme] || CANVAS_THEMES['dark-1'];
+
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      // 1. Background & Grid
+      ctx.fillStyle = themeObj.bg;
+      ctx.fillRect(0, 0, width, height);
+      drawGrid(ctx, cam, width, height, stateRef.current.gridMode, themeObj);
+
+      // 2. World Viewport Bounds for AABB Culling
+      const viewBounds = {
+        minX: -cam.x / cam.zoom - 40,
+        minY: -cam.y / cam.zoom - 40,
+        maxX: (width - cam.x) / cam.zoom + 40,
+        maxY: (height - cam.y) / cam.zoom + 40,
+      };
+
+      ctx.save();
+      ctx.translate(cam.x, cam.y);
+      ctx.scale(cam.zoom, cam.zoom);
+
+      const strokes = strokesRef.current;
+      const active = activeStrokeRef.current;
+      const selectedSet = selectedIdsRef.current;
+
+      // Pass 0: Images (background layer)
+      for (let i = 0; i < strokes.length; i++) {
+        const s = strokes[i];
+        if (s.type !== 'image') continue;
+        if (!boxesIntersect(s.bounds || computeBounds(s), viewBounds)) continue;
+        drawStroke(ctx, s, curTheme, imageCacheRef.current);
+      }
+
+      // Pass A: Highlighters (underneath ink)
+      for (let i = 0; i < strokes.length; i++) {
+        const s = strokes[i];
+        if (s.type !== 'highlighter') continue;
+        if (!boxesIntersect(s.bounds || computeBounds(s), viewBounds)) continue;
+        drawStroke(ctx, s, curTheme, imageCacheRef.current);
+      }
+      if (active && active.type === 'highlighter') {
+        drawStroke(ctx, active, curTheme, imageCacheRef.current);
+      }
+
+      // Pass B: Ink Strokes & Recognized Shapes
+      for (let i = 0; i < strokes.length; i++) {
+        const s = strokes[i];
+        if (s.type === 'highlighter' || s.type === 'image') continue;
+        if (!boxesIntersect(s.bounds || computeBounds(s), viewBounds)) continue;
+        drawStroke(ctx, s, curTheme, imageCacheRef.current);
+      }
+      if (active && active.type !== 'highlighter') {
+        drawStroke(ctx, active, curTheme, imageCacheRef.current);
+      }
+
+      // Pass C: Selection Bounding Box, 8 Scale Handles, Rotation Handle & Movable Anchor Point
+      const isActivelyTransforming =
+        transformStateRef.current?.mode === 'scale' ||
+        transformStateRef.current?.mode === 'rotate';
+      if (selectedSet.size > 0 && !isActivelyTransforming) {
+        const selectedStrokes = strokes.filter((s) => selectedSet.has(s.id));
+        const sb = getCombinedBounds(selectedStrokes);
+        if (sb) {
+          const pad = 8 / cam.zoom;
+          const x1 = sb.minX - pad;
+          const y1 = sb.minY - pad;
+          const x2 = sb.maxX + pad;
+          const y2 = sb.maxY + pad;
+          const cx = (x1 + x2) * 0.5;
+          const cy = (y1 + y2) * 0.5;
+          const rotY = y1 - 28 / cam.zoom;
+
+          ctx.save();
+          ctx.strokeStyle = themeObj.selectionStroke;
+          ctx.fillStyle = themeObj.selectionFill;
+          ctx.lineWidth = 1.4 / cam.zoom;
+          ctx.setLineDash([5 / cam.zoom, 4 / cam.zoom]);
+          ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+          ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+          ctx.setLineDash([]);
+
+          // Stem to Rotation Handle
+          ctx.beginPath();
+          ctx.moveTo(cx, y1);
+          ctx.lineTo(cx, rotY);
+          ctx.stroke();
+
+          // Rotation Handle Circle
+          const hr = 5 / cam.zoom;
+          ctx.fillStyle = themeObj.bg;
+          ctx.beginPath();
+          ctx.arc(cx, rotY, hr * 1.15, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          // 8 Scale Handles (4 corners + 4 edges)
+          const handles = [
+            { x: x1, y: y1 },
+            { x: cx, y: y1 },
+            { x: x2, y: y1 },
+            { x: x2, y: cy },
+            { x: x2, y: y2 },
+            { x: cx, y: y2 },
+            { x: x1, y: y2 },
+            { x: x1, y: cy },
+          ];
+          const hs = 7.5 / cam.zoom;
+          ctx.fillStyle = themeObj.bg;
+          for (let i = 0; i < handles.length; i++) {
+            const h = handles[i];
+            ctx.fillRect(h.x - hs * 0.5, h.y - hs * 0.5, hs, hs);
+            ctx.strokeRect(h.x - hs * 0.5, h.y - hs * 0.5, hs, hs);
+          }
+
+          // Movable Rotation Anchor / Pivot Crosshair (Amber)
+          const px = pivotRef.current ? pivotRef.current.x : cx;
+          const py = pivotRef.current ? pivotRef.current.y : cy;
+          const pr = 6.5 / cam.zoom;
+          ctx.strokeStyle = '#F59E0B';
+          ctx.fillStyle = 'rgba(245, 158, 11, 0.25)';
+          ctx.lineWidth = 1.6 / cam.zoom;
+          ctx.beginPath();
+          ctx.arc(px, py, pr, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(px - pr * 1.5, py);
+          ctx.lineTo(px + pr * 1.5, py);
+          ctx.moveTo(px, py - pr * 1.5);
+          ctx.lineTo(px, py + pr * 1.5);
+          ctx.stroke();
+
+          ctx.restore();
+        }
+      }
+
+      // Pass D: Marquee Selection Box
+      if (marqueeRef.current) {
+        const m = marqueeRef.current;
+        const mx = Math.min(m.x1, m.x2);
+        const my = Math.min(m.y1, m.y2);
+        const mw = Math.abs(m.x2 - m.x1);
+        const mh = Math.abs(m.y2 - m.y1);
+        ctx.save();
+        ctx.fillStyle = themeObj.selectionFill;
+        ctx.strokeStyle = themeObj.selectionStroke;
+        ctx.lineWidth = 1.2 / cam.zoom;
+        ctx.setLineDash([4 / cam.zoom, 4 / cam.zoom]);
+        ctx.fillRect(mx, my, mw, mh);
+        ctx.strokeRect(mx, my, mw, mh);
+        ctx.restore();
+      }
+
+      // Pass E: Multi-Stroke Persistent Laser Trails (2.5s inactivity fade)
+      if (hasLaserStrokes) {
+        const idleMs = activeLaserRef.current
+          ? 0
+          : now - laserLastActivityRef.current;
+        const HOLD_MS = 2500;
+        const FADE_MS = 450;
+        if (idleMs > HOLD_MS + FADE_MS) {
+          laserStrokesRef.current = [];
+        } else {
+          const alpha =
+            idleMs <= HOLD_MS
+              ? 1
+              : Math.max(0, 1 - (idleMs - HOLD_MS) / FADE_MS);
+          const allLaser = activeLaserRef.current
+            ? [...laserStrokesRef.current, activeLaserRef.current]
+            : laserStrokesRef.current;
+
+          for (let i = 0; i < allLaser.length; i++) {
+            const ls = allLaser[i];
+            const pts = ls.points;
+            if (!pts || pts.length < 2) continue;
+            const hex = getAdaptiveColor(ls.colorId, curTheme);
+
+            ctx.save();
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            // Outer glow
+            ctx.globalAlpha = alpha * 0.42;
+            ctx.strokeStyle = hex;
+            ctx.shadowColor = hex;
+            ctx.shadowBlur = 14;
+            ctx.lineWidth = 7 / cam.zoom;
+            ctx.beginPath();
+            ctx.moveTo(pts[0].x, pts[0].y);
+            for (let k = 1; k < pts.length - 1; k++) {
+              const mx = (pts[k].x + pts[k + 1].x) * 0.5;
+              const my = (pts[k].y + pts[k + 1].y) * 0.5;
+              ctx.quadraticCurveTo(pts[k].x, pts[k].y, mx, my);
+            }
+            ctx.lineTo(pts[pts.length - 1].x, pts[pts.length - 1].y);
+            ctx.stroke();
+
+            // Crisp bright inner core
+            ctx.shadowBlur = 0;
+            ctx.globalAlpha = alpha * 0.96;
+            ctx.strokeStyle = '#FFFFFF';
+            ctx.lineWidth = 2.4 / cam.zoom;
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+      }
+
+      ctx.restore(); // End world transform
+
+      // Pass F: Screen-Space Eraser Swipe Trail
+      if (hasEraserTrail) {
+        const trail = eraserTrailRef.current.filter((pt) => now - pt.t < 240);
+        eraserTrailRef.current = trail;
+        if (trail.length > 1) {
+          ctx.save();
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          for (let i = 1; i < trail.length; i++) {
+            const life = 1 - (now - trail[i].t) / 240;
+            ctx.strokeStyle = themeObj.eraserTrail;
+            ctx.globalAlpha = Math.max(0, life * 0.85);
+            ctx.lineWidth = Math.max(1.5, life * 10);
+            ctx.beginPath();
+            ctx.moveTo(trail[i - 1].x, trail[i - 1].y);
+            ctx.lineTo(trail[i].x, trail[i].y);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+      }
+
+      // Pass G: Screen-Space Smooth Tapered Laser Hover Comet Trail
+      if (hasLaserHover) {
+        const HOVER_LIFE = 580;
+        const hTrail = laserHoverTrailRef.current.filter(
+          (pt) => now - pt.t < HOVER_LIFE
+        );
+        laserHoverTrailRef.current = hTrail;
+        if (hTrail.length > 1) {
+          const laserHex = getAdaptiveColor(
+            stateRef.current.toolColors.laser,
+            curTheme
+          );
+          ctx.save();
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          for (let i = 1; i < hTrail.length; i++) {
+            const p0 = hTrail[i - 1];
+            const p1 = hTrail[i];
+            const life = Math.max(0, 1 - (now - p1.t) / HOVER_LIFE);
+            const ease = life * life;
+            ctx.strokeStyle = laserHex;
+            ctx.globalAlpha = ease * 0.65;
+            ctx.lineWidth = Math.max(0.8, ease * 8.5);
+            ctx.beginPath();
+            ctx.moveTo(p0.x, p0.y);
+            ctx.lineTo(p1.x, p1.y);
+            ctx.stroke();
+
+            if (life > 0.35) {
+              ctx.strokeStyle = '#FFFFFF';
+              ctx.globalAlpha = ease * 0.9;
+              ctx.lineWidth = Math.max(0.5, ease * 2.6);
+              ctx.beginPath();
+              ctx.moveTo(p0.x, p0.y);
+              ctx.lineTo(p1.x, p1.y);
+              ctx.stroke();
+            }
+          }
+          // Glowing tip dot
+          const tip = hTrail[hTrail.length - 1];
+          const tipLife = Math.max(0, 1 - (now - tip.t) / HOVER_LIFE);
+          if (tipLife > 0.1) {
+            ctx.fillStyle = laserHex;
+            ctx.shadowColor = laserHex;
+            ctx.shadowBlur = 12;
+            ctx.globalAlpha = tipLife;
+            ctx.beginPath();
+            ctx.arc(tip.x, tip.y, 4.2 * tipLife, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.restore();
+        }
+      }
+
+      ctx.restore();
+    };
+
+    rafId = requestAnimationFrame(renderFrame);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', resize);
+      window.removeEventListener('orientationchange', resize);
+      if (window.visualViewport) {
+        window.visualViewport.removeEventListener('resize', resize);
+      }
+    };
+  }, []);
+
+  // --------------------------------------------------------------------------
+  // Hold-to-Shape Timer Management (875ms delay)
+  // --------------------------------------------------------------------------
+  const clearHoldTimer = useCallback(() => {
+    if (holdTimerRef.current) {
+      clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleHoldRecognition = useCallback(
+    (worldPt) => {
+      clearHoldTimer();
+      holdAnchorRef.current = { x: worldPt.x, y: worldPt.y };
+      holdTimerRef.current = setTimeout(() => {
+        const cur = activeStrokeRef.current;
+        if (!cur || cur.type !== 'draw' || cur.snapped) return;
+        const result = recognizeHeldShape(cur.points);
+        if (result) {
+          cur.points = result.points;
+          cur.closed = Boolean(result.closed);
+          cur.snapped = true;
+          cur.bounds = computeBounds(cur);
+          needsRenderRef.current = true;
+          showToast(`Snapped: ${result.label}`);
+        }
+      }, 875);
+    },
+    [clearHoldTimer, showToast]
+  );
+
+  // --------------------------------------------------------------------------
+  // Pointer, Wheel & Multi-Touch Pinch Handlers
+  // --------------------------------------------------------------------------
+  const handlePointerDown = useCallback(
+    (e) => {
+      if (e.button === 2) return;
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      canvas.setPointerCapture(e.pointerId);
+
+      // Multi-Touch Pinch-to-Zoom & 2-Finger Pan
+      if (e.pointerType === 'touch') {
+        activePointersRef.current.set(e.pointerId, {
+          x: e.clientX,
+          y: e.clientY,
+        });
+        if (activePointersRef.current.size === 2) {
+          clearHoldTimer();
+          activeStrokeRef.current = null;
+          activeLaserRef.current = null;
+          marqueeRef.current = null;
+          const pts = Array.from(activePointersRef.current.values());
+          const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          const midX = (pts[0].x + pts[1].x) * 0.5;
+          const midY = (pts[0].y + pts[1].y) * 0.5;
+          pinchStateRef.current = {
+            startDist: Math.max(10, dist),
+            startZoom: cameraRef.current.zoom,
+            lastMidX: midX,
+            lastMidY: midY,
+          };
+          return;
+        }
+      }
+
+      const { tool: curTool, isSpacePressed: spaceDown } = stateRef.current;
+
+      // Panning (Middle Click, Space+Drag, or Hand tool)
+      if (e.button === 1 || spaceDown || curTool === 'hand') {
+        isPanningRef.current = true;
+        panStartRef.current = {
+          x: e.clientX,
+          y: e.clientY,
+          camX: cameraRef.current.x,
+          camY: cameraRef.current.y,
+        };
+        return;
+      }
+
+      const worldPt = screenToWorld(e.clientX, e.clientY);
+      const cam = cameraRef.current;
+
+      // SELECT TOOL
+      if (curTool === 'select') {
+        // Check handles on existing selection first
+        if (selectedIdsRef.current.size > 0) {
+          const selectedStrokes = strokesRef.current.filter((s) =>
+            selectedIdsRef.current.has(s.id)
+          );
+          const sb = getCombinedBounds(selectedStrokes);
+          if (sb) {
+            const pad = 8 / cam.zoom;
+            const x1 = sb.minX - pad;
+            const y1 = sb.minY - pad;
+            const x2 = sb.maxX + pad;
+            const y2 = sb.maxY + pad;
+            const cx = (x1 + x2) * 0.5;
+            const cy = (y1 + y2) * 0.5;
+            const rotY = y1 - 28 / cam.zoom;
+            const handleHit = 12 / cam.zoom;
+
+            // 1. Movable Pivot / Anchor Handle
+            const px = pivotRef.current ? pivotRef.current.x : cx;
+            const py = pivotRef.current ? pivotRef.current.y : cy;
+            if (Math.hypot(worldPt.x - px, worldPt.y - py) <= handleHit) {
+              transformStateRef.current = { mode: 'pivot' };
+              return;
+            }
+
+            // 2. Rotation Handle
+            if (Math.hypot(worldPt.x - cx, worldPt.y - rotY) <= handleHit) {
+              if (!pivotRef.current) {
+                pivotRef.current = { x: cx, y: cy };
+              }
+              transformStateRef.current = {
+                mode: 'rotate',
+                pivot: { x: px, y: py },
+                startAngle: Math.atan2(worldPt.y - py, worldPt.x - px),
+              };
+              dragOriginalStrokesRef.current = strokesRef.current.map((s) =>
+                selectedIdsRef.current.has(s.id)
+                  ? JSON.parse(JSON.stringify(s))
+                  : s
+              );
+              setIsHidingTransformUI(true);
+              needsRenderRef.current = true;
+              return;
+            }
+
+            // 3. 8 Scale Handles (4 corners + 4 X/Y edges)
+            const scaleHandles = [
+              { name: 'tl', x: x1, y: y1 },
+              { name: 't', x: cx, y: y1 },
+              { name: 'tr', x: x2, y: y1 },
+              { name: 'r', x: x2, y: cy },
+              { name: 'br', x: x2, y: y2 },
+              { name: 'b', x: cx, y: y2 },
+              { name: 'bl', x: x1, y: y2 },
+              { name: 'l', x: x1, y: cy },
+            ];
+            const hitScale = scaleHandles.find(
+              (h) => Math.hypot(worldPt.x - h.x, worldPt.y - h.y) <= handleHit
+            );
+            if (hitScale) {
+              transformStateRef.current = {
+                mode: 'scale',
+                handle: hitScale.name,
+                origBox: { x1, y1, x2, y2 },
+                origPivot: pivotRef.current ? { ...pivotRef.current } : null,
+              };
+              dragOriginalStrokesRef.current = strokesRef.current.map((s) =>
+                selectedIdsRef.current.has(s.id)
+                  ? JSON.parse(JSON.stringify(s))
+                  : s
+              );
+              setIsHidingTransformUI(true);
+              needsRenderRef.current = true;
+              return;
+            }
+          }
+        }
+
+        // Hit-test existing items (top-most first)
+        const threshold = 10 / cam.zoom;
+        let hitItem = null;
+        for (let i = strokesRef.current.length - 1; i >= 0; i--) {
+          if (isPointNearStroke(worldPt.x, worldPt.y, strokesRef.current[i], threshold)) {
+            hitItem = strokesRef.current[i];
+            break;
+          }
+        }
+
+        if (hitItem) {
+          if (e.shiftKey) {
+            if (selectedIdsRef.current.has(hitItem.id)) {
+              selectedIdsRef.current.delete(hitItem.id);
+            } else {
+              selectedIdsRef.current.add(hitItem.id);
+            }
+            pivotRef.current = null;
+          } else if (!selectedIdsRef.current.has(hitItem.id)) {
+            selectedIdsRef.current = new Set([hitItem.id]);
+            pivotRef.current = null;
+          }
+
+          transformStateRef.current = {
+            mode: 'move',
+            startX: worldPt.x,
+            startY: worldPt.y,
+            origPivot: pivotRef.current ? { ...pivotRef.current } : null,
+          };
+          dragOriginalStrokesRef.current = strokesRef.current;
+          needsRenderRef.current = true;
+        } else {
+          if (!e.shiftKey) {
+            selectedIdsRef.current.clear();
+            pivotRef.current = null;
+          }
+          marqueeRef.current = {
+            x1: worldPt.x,
+            y1: worldPt.y,
+            x2: worldPt.x,
+            y2: worldPt.y,
+          };
+          needsRenderRef.current = true;
+        }
+        return;
+      }
+
+      // SWIPE ERASER
+      if (curTool === 'eraser') {
+        erasedThisDragRef.current = false;
+        preEraseSnapshotRef.current = strokesRef.current;
+        eraserTrailRef.current.push({
+          x: e.clientX,
+          y: e.clientY,
+          t: performance.now(),
+        });
+        const threshold = 12 / cam.zoom;
+        const remaining = strokesRef.current.filter(
+          (s) => !isPointNearStroke(worldPt.x, worldPt.y, s, threshold)
+        );
+        if (remaining.length !== strokesRef.current.length) {
+          erasedThisDragRef.current = true;
+          strokesRef.current = remaining;
+          selectedIdsRef.current.clear();
+          pivotRef.current = null;
+          needsRenderRef.current = true;
+        }
+        return;
+      }
+
+      // LASER POINTER
+      if (curTool === 'laser') {
+        laserHoverTrailRef.current = [];
+        laserLastActivityRef.current = performance.now();
+        activeLaserRef.current = {
+          id: makeId(),
+          colorId: stateRef.current.toolColors.laser,
+          points: [{ x: worldPt.x, y: worldPt.y }],
+          createdAt: performance.now(),
+        };
+        needsRenderRef.current = true;
+        return;
+      }
+
+      // DRAW OR HIGHLIGHTER
+      if (curTool === 'draw' || curTool === 'highlighter') {
+        selectedIdsRef.current.clear();
+        pivotRef.current = null;
+        const pressure =
+          e.pointerType === 'pen' && e.pressure > 0 ? e.pressure : 0.56;
+        const newStroke = {
+          id: makeId(),
+          type: curTool,
+          colorId:
+            curTool === 'highlighter'
+              ? stateRef.current.toolColors.highlighter
+              : stateRef.current.toolColors.draw,
+          size: stateRef.current.strokeSize,
+          dash: curTool === 'draw' ? stateRef.current.dashStyle : 'solid',
+          fill: curTool === 'draw' ? stateRef.current.fillMode : 'none',
+          closed: false,
+          snapped: false,
+          points: [{ x: worldPt.x, y: worldPt.y, p: pressure }],
+        };
+        activeStrokeRef.current = newStroke;
+        if (curTool === 'draw') {
+          scheduleHoldRecognition(worldPt);
+        }
+        needsRenderRef.current = true;
+      }
+    },
+    [clearHoldTimer, scheduleHoldRecognition, screenToWorld]
+  );
+
+  const handlePointerMove = useCallback(
+    (e) => {
+      // Multi-Touch Pinch Update
+      if (e.pointerType === 'touch' && activePointersRef.current.has(e.pointerId)) {
+        activePointersRef.current.set(e.pointerId, {
+          x: e.clientX,
+          y: e.clientY,
+        });
+        if (activePointersRef.current.size === 2 && pinchStateRef.current) {
+          const pts = Array.from(activePointersRef.current.values());
+          const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          const midX = (pts[0].x + pts[1].x) * 0.5;
+          const midY = (pts[0].y + pts[1].y) * 0.5;
+          const ps = pinchStateRef.current;
+
+          const cam = cameraRef.current;
+          const targetZoom = Math.max(
+            0.1,
+            Math.min(8, ps.startZoom * (dist / ps.startDist))
+          );
+          const wx = (ps.lastMidX - cam.x) / cam.zoom;
+          const wy = (ps.lastMidY - cam.y) / cam.zoom;
+          cam.zoom = targetZoom;
+          cam.x = midX - wx * targetZoom;
+          cam.y = midY - wy * targetZoom;
+          ps.lastMidX = midX;
+          ps.lastMidY = midY;
+          needsRenderRef.current = true;
+          syncFlags();
+          return;
+        }
+      }
+
+      // Panning
+      if (isPanningRef.current) {
+        const dx = e.clientX - panStartRef.current.x;
+        const dy = e.clientY - panStartRef.current.y;
+        cameraRef.current.x = panStartRef.current.camX + dx;
+        cameraRef.current.y = panStartRef.current.camY + dy;
+        needsRenderRef.current = true;
+        return;
+      }
+
+      const worldPt = screenToWorld(e.clientX, e.clientY);
+
+      // Active Selection Transforms (Pivot, Rotate, Scale, Move)
+      if (transformStateRef.current) {
+        const ts = transformStateRef.current;
+        if (ts.mode === 'pivot') {
+          pivotRef.current = { x: worldPt.x, y: worldPt.y };
+          needsRenderRef.current = true;
+          return;
+        }
+
+        if (ts.mode === 'rotate' && dragOriginalStrokesRef.current) {
+          let delta =
+            Math.atan2(worldPt.y - ts.pivot.y, worldPt.x - ts.pivot.x) -
+            ts.startAngle;
+          if (e.shiftKey) {
+            const snap = (15 * Math.PI) / 180;
+            delta = Math.round(delta / snap) * snap;
+          }
+          strokesRef.current = dragOriginalStrokesRef.current.map((s) =>
+            selectedIdsRef.current.has(s.id)
+              ? rotateItem(s, ts.pivot.x, ts.pivot.y, delta)
+              : s
+          );
+          needsRenderRef.current = true;
+          return;
+        }
+
+        if (ts.mode === 'scale' && dragOriginalStrokesRef.current) {
+          const { x1, y1, x2, y2 } = ts.origBox;
+          const bw = Math.max(8, x2 - x1);
+          const bh = Math.max(8, y2 - y1);
+          const h = ts.handle;
+
+          let anchorX = (x1 + x2) * 0.5;
+          let anchorY = (y1 + y2) * 0.5;
+          let sx = 1;
+          let sy = 1;
+
+          if (h.includes('r')) {
+            anchorX = x1;
+            sx = Math.max(0.08, (worldPt.x - x1) / bw);
+          } else if (h.includes('l')) {
+            anchorX = x2;
+            sx = Math.max(0.08, (x2 - worldPt.x) / bw);
+          }
+
+          if (h.includes('b')) {
+            anchorY = y1;
+            sy = Math.max(0.08, (worldPt.y - y1) / bh);
+          } else if (h.includes('t')) {
+            anchorY = y2;
+            sy = Math.max(0.08, (y2 - worldPt.y) / bh);
+          }
+
+          if (e.shiftKey && h.length === 2) {
+            const uniform = (sx + sy) * 0.5;
+            sx = uniform;
+            sy = uniform;
+          }
+
+          strokesRef.current = dragOriginalStrokesRef.current.map((s) =>
+            selectedIdsRef.current.has(s.id)
+              ? scaleItem(s, anchorX, anchorY, sx, sy)
+              : s
+          );
+          if (ts.origPivot) {
+            pivotRef.current = {
+              x: anchorX + (ts.origPivot.x - anchorX) * sx,
+              y: anchorY + (ts.origPivot.y - anchorY) * sy,
+            };
+          }
+          needsRenderRef.current = true;
+          return;
+        }
+
+        if (ts.mode === 'move' && dragOriginalStrokesRef.current) {
+          const dx = worldPt.x - ts.startX;
+          const dy = worldPt.y - ts.startY;
+          strokesRef.current = dragOriginalStrokesRef.current.map((s) =>
+            selectedIdsRef.current.has(s.id) ? translateItem(s, dx, dy) : s
+          );
+          if (ts.origPivot) {
+            pivotRef.current = {
+              x: ts.origPivot.x + dx,
+              y: ts.origPivot.y + dy,
+            };
+          }
+          needsRenderRef.current = true;
+          return;
+        }
+      }
+
+      // Marquee Drag
+      if (marqueeRef.current) {
+        marqueeRef.current.x2 = worldPt.x;
+        marqueeRef.current.y2 = worldPt.y;
+        const m = marqueeRef.current;
+        const box = {
+          minX: Math.min(m.x1, m.x2),
+          minY: Math.min(m.y1, m.y2),
+          maxX: Math.max(m.x1, m.x2),
+          maxY: Math.max(m.y1, m.y2),
+        };
+        const nextSet = new Set();
+        for (let i = 0; i < strokesRef.current.length; i++) {
+          const s = strokesRef.current[i];
+          if (boxesIntersect(s.bounds || computeBounds(s), box)) {
+            nextSet.add(s.id);
+          }
+        }
+        selectedIdsRef.current = nextSet;
+        pivotRef.current = null;
+        needsRenderRef.current = true;
+        return;
+      }
+
+      // Swipe Eraser Drag
+      if (
+        stateRef.current.tool === 'eraser' &&
+        preEraseSnapshotRef.current !== null
+      ) {
+        const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+        const threshold = 12 / cameraRef.current.zoom;
+        const now = performance.now();
+        for (let k = 0; k < events.length; k++) {
+          const ev = events[k];
+          eraserTrailRef.current.push({ x: ev.clientX, y: ev.clientY, t: now });
+          const wp = screenToWorld(ev.clientX, ev.clientY);
+          const remaining = strokesRef.current.filter(
+            (s) => !isPointNearStroke(wp.x, wp.y, s, threshold)
+          );
+          if (remaining.length !== strokesRef.current.length) {
+            erasedThisDragRef.current = true;
+            strokesRef.current = remaining;
+            selectedIdsRef.current.clear();
+            pivotRef.current = null;
+          }
+        }
+        needsRenderRef.current = true;
+        return;
+      }
+
+      // Active Laser Drawing
+      if (activeLaserRef.current) {
+        const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+        const pts = activeLaserRef.current.points;
+        for (let k = 0; k < events.length; k++) {
+          const wp = screenToWorld(events[k].clientX, events[k].clientY);
+          const last = pts[pts.length - 1];
+          if (!last || Math.hypot(wp.x - last.x, wp.y - last.y) > 1.2) {
+            pts.push({ x: wp.x, y: wp.y });
+          }
+        }
+        laserLastActivityRef.current = performance.now();
+        needsRenderRef.current = true;
+        return;
+      }
+
+      // Laser Hover Comet Trail (Speed-adaptive sub-pixel interpolation every 2.5px)
+      if (stateRef.current.tool === 'laser' && e.buttons === 0) {
+        const now = performance.now();
+        const trail = laserHoverTrailRef.current;
+        const last = trail[trail.length - 1];
+        if (last) {
+          const dist = Math.hypot(e.clientX - last.x, e.clientY - last.y);
+          if (dist > 1.5) {
+            const steps = Math.min(40, Math.max(1, Math.ceil(dist / 2.5)));
+            for (let s = 1; s <= steps; s++) {
+              const t = s / steps;
+              trail.push({
+                x: last.x + (e.clientX - last.x) * t,
+                y: last.y + (e.clientY - last.y) * t,
+                t: last.t + (now - last.t) * t,
+              });
+            }
+          }
+        } else {
+          trail.push({ x: e.clientX, y: e.clientY, t: now });
+        }
+        needsRenderRef.current = true;
+        return;
+      }
+
+      // Active Draw / Highlighter Stroke
+      if (activeStrokeRef.current) {
+        const cur = activeStrokeRef.current;
+        if (cur.snapped) return; // Keep snapped shape locked until pointer release
+        const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+        const pts = cur.points;
+        for (let k = 0; k < events.length; k++) {
+          const ev = events[k];
+          const wp = screenToWorld(ev.clientX, ev.clientY);
+          const last = pts[pts.length - 1];
+          if (
+            !last ||
+            Math.hypot(wp.x - last.x, wp.y - last.y) >
+              1.1 / cameraRef.current.zoom
+          ) {
+            const p =
+              ev.pointerType === 'pen' && ev.pressure > 0 ? ev.pressure : 0.56;
+            pts.push({ x: wp.x, y: wp.y, p });
+          }
+        }
+
+        // Reset hold-to-shape timer if pointer moved beyond small jitter threshold
+        if (cur.type === 'draw' && holdAnchorRef.current) {
+          const moved = Math.hypot(
+            worldPt.x - holdAnchorRef.current.x,
+            worldPt.y - holdAnchorRef.current.y
+          );
+          if (moved > 6 / cameraRef.current.zoom) {
+            scheduleHoldRecognition(worldPt);
+          }
+        }
+        needsRenderRef.current = true;
+      }
+    },
+    [scheduleHoldRecognition, screenToWorld, syncFlags]
+  );
+
+  const handlePointerUp = useCallback(
+    (e) => {
+      clearHoldTimer();
+
+      if (e.pointerType === 'touch') {
+        activePointersRef.current.delete(e.pointerId);
+        if (activePointersRef.current.size < 2) {
+          pinchStateRef.current = null;
+        }
+      }
+
+      if (isPanningRef.current) {
+        isPanningRef.current = false;
+        saveToStorage();
+        return;
+      }
+
+      // Finish Scale / Rotate / Pivot
+      if (
+        transformStateRef.current &&
+        transformStateRef.current.mode !== 'move'
+      ) {
+        const mode = transformStateRef.current.mode;
+        transformStateRef.current = null;
+        setIsHidingTransformUI(false);
+        if (
+          mode !== 'pivot' &&
+          dragOriginalStrokesRef.current &&
+          strokesRef.current !== dragOriginalStrokesRef.current
+        ) {
+          historyRef.current.past.push(dragOriginalStrokesRef.current);
+          historyRef.current.future = [];
+          syncFlags();
+          saveToStorage();
+        }
+        dragOriginalStrokesRef.current = null;
+        needsRenderRef.current = true;
+        return;
+      }
+
+      // Finish Move
+      if (
+        transformStateRef.current &&
+        transformStateRef.current.mode === 'move'
+      ) {
+        transformStateRef.current = null;
+        if (
+          dragOriginalStrokesRef.current &&
+          strokesRef.current !== dragOriginalStrokesRef.current
+        ) {
+          historyRef.current.past.push(dragOriginalStrokesRef.current);
+          historyRef.current.future = [];
+          syncFlags();
+          saveToStorage();
+        }
+        dragOriginalStrokesRef.current = null;
+        needsRenderRef.current = true;
+        return;
+      }
+
+      // Finish Marquee
+      if (marqueeRef.current) {
+        marqueeRef.current = null;
+        needsRenderRef.current = true;
+        return;
+      }
+
+      // Finish Swipe Eraser
+      if (preEraseSnapshotRef.current !== null) {
+        if (erasedThisDragRef.current) {
+          historyRef.current.past.push(preEraseSnapshotRef.current);
+          historyRef.current.future = [];
+          syncFlags();
+          saveToStorage();
+        }
+        preEraseSnapshotRef.current = null;
+        erasedThisDragRef.current = false;
+        return;
+      }
+
+      // Finish Active Laser Stroke
+      if (activeLaserRef.current) {
+        laserStrokesRef.current.push(activeLaserRef.current);
+        activeLaserRef.current = null;
+        laserLastActivityRef.current = performance.now();
+        needsRenderRef.current = true;
+        return;
+      }
+
+      // Finish Draw / Highlighter Stroke
+      if (activeStrokeRef.current) {
+        const finished = activeStrokeRef.current;
+        finished.bounds = computeBounds(finished);
+        activeStrokeRef.current = null;
+        commitStrokes([...strokesRef.current, finished]);
+      }
+    },
+    [clearHoldTimer, commitStrokes, saveToStorage, syncFlags]
+  );
+
+  const handleWheel = useCallback(
+    (e) => {
+      e.preventDefault();
+      if (e.ctrlKey || e.metaKey || Math.abs(e.deltaY) > 0) {
+        const factor = e.deltaY < 0 ? 1.1 : 1 / 1.1;
+        zoomAtPoint(factor, e.clientX, e.clientY);
+      }
+    },
+    [zoomAtPoint]
+  );
+
+  // Drag & Drop Image / PDF onto Canvas
+  const handleDrop = useCallback(
+    (e) => {
+      e.preventDefault();
+      const files = Array.from(e.dataTransfer?.files || []);
+      files.forEach((f) => {
+        if (f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')) {
+          importPdfFile(f);
+        } else if (f.type.startsWith('image/')) {
+          importImageFile(f);
+        }
+      });
+    },
+    [importImageFile, importPdfFile]
+  );
+
+  // Clipboard Paste (System Images)
+  useEffect(() => {
+    const onPaste = (e) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].type.startsWith('image/')) {
+          const blob = items[i].getAsFile();
+          if (blob) {
+            e.preventDefault();
+            importImageFile(blob);
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [importImageFile]);
+
+  // --------------------------------------------------------------------------
+  // Keyboard Shortcuts (Single-key tools, 1-5 & Numpad 1-5 colors, Ctrl+S/O/A/C/V/D/Z/Y, Esc)
+  // --------------------------------------------------------------------------
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
+
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        setIsSpacePressed(true);
+        return;
+      }
+
+      // Escape: Exit Focus Mode, clear selection & laser, switch to Select, Fill=None, Stroke=Draw
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setFocusMode(false);
+        selectedIdsRef.current.clear();
+        pivotRef.current = null;
+        laserStrokesRef.current = [];
+        activeLaserRef.current = null;
+        setTool('select');
+        setFillMode('none');
+        setDashStyle('draw');
+        needsRenderRef.current = true;
+        return;
+      }
+
+      if (mod && key === 's') {
+        e.preventDefault();
+        handleSaveBoard();
+        return;
+      }
+      if (mod && key === 'o') {
+        e.preventDefault();
+        handleOpenBoardClick();
+        return;
+      }
+      if (mod && key === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if (mod && key === 'y') {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if (mod && key === 'a') {
+        e.preventDefault();
+        setTool('select');
+        selectedIdsRef.current = new Set(strokesRef.current.map((s) => s.id));
+        pivotRef.current = null;
+        needsRenderRef.current = true;
+        return;
+      }
+      if (mod && key === 'c') {
+        if (selectedIdsRef.current.size > 0) {
+          clipboardRef.current = strokesRef.current
+            .filter((s) => selectedIdsRef.current.has(s.id))
+            .map((s) => JSON.parse(JSON.stringify(s)));
+          showToast(`Copied ${clipboardRef.current.length} item(s)`);
+        }
+        return;
+      }
+      if (mod && key === 'v') {
+        // If internal clipboard has items and user presses Ctrl+V without an image in system clipboard
+        if (clipboardRef.current.length > 0) {
+          const offset = 24 / cameraRef.current.zoom;
+          const pasted = clipboardRef.current.map((s) => {
+            const cloned = translateItem({ ...s, id: makeId() }, offset, offset);
+            ensureImageLoaded(cloned);
+            return cloned;
+          });
+          selectedIdsRef.current = new Set(pasted.map((s) => s.id));
+          pivotRef.current = null;
+          commitStrokes([...strokesRef.current, ...pasted]);
+        }
+        return;
+      }
+      if (mod && key === 'd') {
+        e.preventDefault();
+        if (selectedIdsRef.current.size > 0) {
+          const offset = 24 / cameraRef.current.zoom;
+          const dupes = strokesRef.current
+            .filter((s) => selectedIdsRef.current.has(s.id))
+            .map((s) => {
+              const cloned = translateItem(
+                { ...JSON.parse(JSON.stringify(s)), id: makeId() },
+                offset,
+                offset
+              );
+              ensureImageLoaded(cloned);
+              return cloned;
+            });
+          selectedIdsRef.current = new Set(dupes.map((s) => s.id));
+          pivotRef.current = null;
+          commitStrokes([...strokesRef.current, ...dupes]);
+        }
+        return;
+      }
+      if (mod && key === '0') {
+        e.preventDefault();
+        handleZoomReset();
+        return;
+      }
+
+      if (e.shiftKey && (e.key === '!' || e.code === 'Digit1')) {
+        e.preventDefault();
+        handleZoomFit();
+        return;
+      }
+
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (selectedIdsRef.current.size > 0) {
+          e.preventDefault();
+          handleDeleteSelected();
+        }
+        return;
+      }
+
+      // Number & Numpad 1-5 Color Shortcuts (without Shift/Ctrl)
+      if (!mod && !e.shiftKey && !e.altKey) {
+        const digitMatch = e.code.match(/^(?:Digit|Numpad)([1-5])$/);
+        if (digitMatch) {
+          const idx = Number(digitMatch[1]) - 1;
+          if (ADAPTIVE_PALETTE[idx]) {
+            handleSelectColor(ADAPTIVE_PALETTE[idx].id);
+            return;
+          }
+        }
+
+        if (key === 'v' || key === 'a') setTool('select');
+        else if (key === 'h') setTool('hand');
+        else if (key === 'd') setTool('draw');
+        else if (key === 'm') setTool('highlighter');
+        else if (key === 'e') setTool('eraser');
+        else if (key === 'l') setTool('laser');
+        else if (key === 'g') {
+          setGridMode((prev) =>
+            prev === 'dots' ? 'lines' : prev === 'lines' ? 'none' : 'dots'
+          );
+        } else if (key === 'f') {
+          setFocusMode((prev) => !prev);
+        }
+      }
+    };
+
+    const onKeyUp = (e) => {
+      if (e.code === 'Space') setIsSpacePressed(false);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [
+    commitStrokes,
+    ensureImageLoaded,
+    handleDeleteSelected,
+    handleOpenBoardClick,
+    handleRedo,
+    handleSaveBoard,
+    handleSelectColor,
+    handleUndo,
+    handleZoomFit,
+    handleZoomReset,
+    showToast,
+  ]);
+
+  // --------------------------------------------------------------------------
+  // Computed UI Helpers
+  // --------------------------------------------------------------------------
+  const getCursorClass = () => {
+    if (isHidingTransformUI) return 'cursor-none';
+    if (isSpacePressed || tool === 'hand')
+      return 'cursor-grab active:cursor-grabbing';
+    if (tool === 'select') return 'cursor-default';
+    if (tool === 'eraser') return 'cursor-cell';
+    return 'cursor-crosshair';
+  };
+
+  const isDark = isDarkTheme(theme);
+  const isVerticalDock = dockPosition === 'left' || dockPosition === 'right';
+  const dockDividerClass = isVerticalDock
+    ? 'h-px w-4 my-1 shrink-0 opacity-25'
+    : 'w-px h-4 mx-1 mt-1 shrink-0 opacity-25';
+  const dockPosIcon =
+    dockPosition === 'right'
+      ? Icons.dockRight
+      : dockPosition === 'bottom'
+      ? Icons.dockBottom
+      : dockPosition === 'left'
+      ? Icons.dockLeft
+      : Icons.dockTop;
+
+  const currentThemeObj = CANVAS_THEMES[theme] || CANVAS_THEMES['dark-1'];
+  const activeDrawHex = getAdaptiveColor(toolColors.draw, theme);
+  const activeHighlighterHex = getAdaptiveColor(toolColors.highlighter, theme);
+  const activeLaserHex = getAdaptiveColor(toolColors.laser, theme);
+
+  const dashIcon =
+    dashStyle === 'draw'
+      ? Icons.dashDraw
+      : dashStyle === 'dashed'
+      ? Icons.dashDashed
+      : dashStyle === 'dotted'
+      ? Icons.dashDotted
+      : Icons.dashSolid;
+
+  const fillIcon =
+    fillMode === 'semi'
+      ? Icons.fillSemi
+      : fillMode === 'solid'
+      ? Icons.fillSolid
+      : fillMode === 'pattern'
+      ? Icons.fillPattern
+      : Icons.fillNone;
+
+  const uiDropShadow = isDark
+    ? 'drop-shadow(0 2px 6px rgba(0, 0, 0, 0.7))'
+    : 'drop-shadow(0 2px 5px rgba(15, 23, 42, 0.22))';
+
+  return (
+    <div
+      className="relative w-screen h-[100dvh] overflow-hidden select-none"
+      style={{ backgroundColor: currentThemeObj.bg }}
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={handleDrop}
+    >
+      {/* 60 FPS Infinite HTML5 2D Canvas */}
+      <canvas
+        ref={canvasRef}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onWheel={handleWheel}
+        onContextMenu={(e) => e.preventDefault()}
+        className={`block w-full h-full touch-none ${getCursorClass()}`}
+      />
+
+      {/* Hidden File Inputs */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".json"
+        onChange={handleFallbackOpenFile}
+        className="hidden"
+      />
+      <input
+        ref={mediaInputRef}
+        type="file"
+        accept="image/*,.pdf,application/pdf"
+        multiple
+        onChange={handleUnifiedMediaChange}
+        className="hidden"
+      />
+
+      {/* Single-Line Transparent Proximity macOS Dock (Top / Right / Bottom / Left) */}
+      {!focusMode && (
+        <MacDock
+          isDark={isDark}
+          uiDropShadow={uiDropShadow}
+          position={dockPosition}
+        >
+          {/* Core Drawing & Navigation Tools */}
+          <MacDockItem
+            id="tool-select"
+            onClick={() => setTool('select')}
+            active={tool === 'select'}
+            label="Select"
+            shortcut="V / A"
+            isDark={isDark}
+            iconColor={isDark ? '#38BDF8' : '#0284C7'}
+          >
+            {Icons.select}
+          </MacDockItem>
+
+          <MacDockItem
+            id="tool-hand"
+            onClick={() => setTool('hand')}
+            active={tool === 'hand'}
+            label="Hand Pan"
+            shortcut="H"
+            isDark={isDark}
+            iconColor={isDark ? '#A78BFA' : '#7C3AED'}
+          >
+            {Icons.hand}
+          </MacDockItem>
+
+          <MacDockItem
+            id="tool-draw"
+            onClick={() => setTool('draw')}
+            active={tool === 'draw'}
+            label="Draw"
+            shortcut="D"
+            isDark={isDark}
+            iconColor={activeDrawHex}
+          >
+            {Icons.draw}
+          </MacDockItem>
+
+          <MacDockItem
+            id="tool-highlighter"
+            onClick={() => setTool('highlighter')}
+            active={tool === 'highlighter'}
+            label="Highlighter"
+            shortcut="M"
+            isDark={isDark}
+            iconColor={activeHighlighterHex}
+          >
+            {Icons.highlighter}
+          </MacDockItem>
+
+          <MacDockItem
+            id="tool-eraser"
+            onClick={() => setTool('eraser')}
+            active={tool === 'eraser'}
+            label="Swipe Eraser"
+            shortcut="E"
+            isDark={isDark}
+            iconColor={isDark ? '#F472B6' : '#DB2777'}
+          >
+            {Icons.eraser}
+          </MacDockItem>
+
+          <MacDockItem
+            id="tool-laser"
+            onClick={() => setTool('laser')}
+            active={tool === 'laser'}
+            label="Laser Pointer"
+            shortcut="L"
+            isDark={isDark}
+            iconColor={activeLaserHex}
+          >
+            {Icons.laser}
+          </MacDockItem>
+
+          <span
+            className={dockDividerClass}
+            style={{ backgroundColor: isDark ? '#FFFFFF' : '#0F172A' }}
+          />
+
+          {/* 5 Adaptive Colors (Independent per Draw / Highlighter / Laser, Shortcuts 1-5 & Numpad 1-5) */}
+          {ADAPTIVE_PALETTE.map((swatch) => {
+            const hex = isDark ? swatch.dark : swatch.light;
+            const isActiveColor = colorId === swatch.id;
+            return (
+              <MacDockItem
+                key={swatch.id}
+                id={`color-${swatch.id}`}
+                onClick={() => handleSelectColor(swatch.id)}
+                active={isActiveColor}
+                label={swatch.name}
+                shortcut={swatch.key}
+                isDark={isDark}
+                iconColor={hex}
+                accentDotColor={hex}
+                baseWidth={22}
+                baseHeight={22}
+              >
+                <span
+                  className="w-[74%] h-[74%] rounded-full block"
+                  style={{
+                    backgroundColor: hex,
+                    boxShadow: isActiveColor
+                      ? `0 0 0 1.5px ${isDark ? '#161616' : '#FFFFFF'}, 0 0 8px ${hex}`
+                      : 'none',
+                  }}
+                />
+              </MacDockItem>
+            );
+          })}
+
+          <span
+            className={dockDividerClass}
+            style={{ backgroundColor: isDark ? '#FFFFFF' : '#0F172A' }}
+          />
+
+          {/* 3 Pen Size Presets (4px, 6px, 10px) + Stroke Dash + Fill Mode */}
+          {PEN_SIZES.map((ps) => (
+            <MacDockItem
+              key={ps.id}
+              id={`size-${ps.id}`}
+              onClick={() => handleSelectSize(ps.value)}
+              active={strokeSize === ps.value}
+              label={`Size: ${ps.label}`}
+              isDark={isDark}
+              iconColor={isDark ? '#E2E8F0' : '#1E293B'}
+              baseWidth={22}
+              baseHeight={22}
+            >
+              <span className="text-[11px] font-bold tracking-tight leading-none">
+                {ps.text}
+              </span>
+            </MacDockItem>
+          ))}
+
+          <MacDockItem
+            id="style-dash"
+            onClick={handleCycleDash}
+            active={dashStyle !== 'solid'}
+            label={`Stroke: ${
+              DASH_STYLES.find((d) => d.id === dashStyle)?.label || dashStyle
+            }`}
+            isDark={isDark}
+            iconColor={isDark ? '#60A5FA' : '#2563EB'}
+          >
+            {dashIcon}
+          </MacDockItem>
+
+          <MacDockItem
+            id="style-fill"
+            onClick={handleCycleFill}
+            active={fillMode !== 'none'}
+            label={`Fill: ${
+              FILL_MODES.find((f) => f.id === fillMode)?.label || fillMode
+            }`}
+            isDark={isDark}
+            iconColor={isDark ? '#C084FC' : '#9333EA'}
+          >
+            {fillIcon}
+          </MacDockItem>
+
+          <span
+            className={dockDividerClass}
+            style={{ backgroundColor: isDark ? '#FFFFFF' : '#0F172A' }}
+          />
+
+          {/* History Controls */}
+          <MacDockItem
+            id="hist-undo"
+            onClick={handleUndo}
+            disabled={!canUndo}
+            label="Undo"
+            shortcut="Ctrl+Z"
+            isDark={isDark}
+            iconColor={isDark ? '#FBBF24' : '#D97706'}
+          >
+            {Icons.undo}
+          </MacDockItem>
+
+          <MacDockItem
+            id="hist-redo"
+            onClick={handleRedo}
+            disabled={!canRedo}
+            label="Redo"
+            shortcut="Ctrl+Y"
+            isDark={isDark}
+            iconColor={isDark ? '#FBBF24' : '#D97706'}
+          >
+            {Icons.redo}
+          </MacDockItem>
+
+          <MacDockItem
+            id="hist-clear"
+            onClick={handleClearCanvas}
+            label="Clear Canvas"
+            isDark={isDark}
+            iconColor={isDark ? '#F87171' : '#DC2626'}
+          >
+            {Icons.clear}
+          </MacDockItem>
+
+          <span
+            className={dockDividerClass}
+            style={{ backgroundColor: isDark ? '#FFFFFF' : '#0F172A' }}
+          />
+
+          {/* Zoom Controls (All consolidated in Dock) */}
+          <MacDockItem
+            id="zoom-out"
+            onClick={handleZoomOut}
+            label="Zoom Out"
+            isDark={isDark}
+            iconColor={isDark ? '#2DD4BF' : '#0D9488'}
+          >
+            {Icons.zoomOut}
+          </MacDockItem>
+
+          <MacDockItem
+            id="zoom-reset"
+            onClick={handleZoomReset}
+            label="Reset Zoom (100%)"
+            shortcut="Ctrl+0"
+            isDark={isDark}
+            iconColor={isDark ? '#E2E8F0' : '#1E293B'}
+            baseWidth={34}
+            baseHeight={24}
+          >
+            <span className="text-[10px] font-semibold tabular-nums leading-none">
+              {zoomPercent}%
+            </span>
+          </MacDockItem>
+
+          <MacDockItem
+            id="zoom-in"
+            onClick={handleZoomIn}
+            label="Zoom In"
+            isDark={isDark}
+            iconColor={isDark ? '#2DD4BF' : '#0D9488'}
+          >
+            {Icons.zoomIn}
+          </MacDockItem>
+
+          <MacDockItem
+            id="zoom-fit"
+            onClick={handleZoomFit}
+            label="Zoom to Fit"
+            shortcut="Shift+1"
+            isDark={isDark}
+            iconColor={isDark ? '#2DD4BF' : '#0D9488'}
+          >
+            {Icons.zoomFit}
+          </MacDockItem>
+
+          <span
+            className={dockDividerClass}
+            style={{ backgroundColor: isDark ? '#FFFFFF' : '#0F172A' }}
+          />
+
+          {/* View Controls */}
+          <MacDockItem
+            id="view-grid"
+            onClick={() =>
+              setGridMode((prev) =>
+                prev === 'dots' ? 'lines' : prev === 'lines' ? 'none' : 'dots'
+              )
+            }
+            active={gridMode !== 'none'}
+            label={`Grid: ${gridMode}`}
+            shortcut="G"
+            isDark={isDark}
+            iconColor={isDark ? '#818CF8' : '#4F46E5'}
+          >
+            {Icons.grid}
+          </MacDockItem>
+
+          <MacDockItem
+            id="view-theme"
+            onClick={handleCycleTheme}
+            label={`Theme: ${currentThemeObj.label}`}
+            isDark={isDark}
+            iconColor={isDark ? '#FBBF24' : '#4F46E5'}
+          >
+            {isDark ? Icons.sun : Icons.moon}
+          </MacDockItem>
+
+          <MacDockItem
+            id="view-dock-pos"
+            onClick={handleCycleDockPosition}
+            label={`Dock Position: ${
+              dockPosition.charAt(0).toUpperCase() + dockPosition.slice(1)
+            }`}
+            isDark={isDark}
+            iconColor={isDark ? '#38BDF8' : '#0284C7'}
+          >
+            {dockPosIcon}
+          </MacDockItem>
+
+          <MacDockItem
+            id="view-focus"
+            onClick={() => setFocusMode(true)}
+            label="Focus Mode"
+            shortcut="F"
+            isDark={isDark}
+            iconColor={isDark ? '#34D399' : '#059669'}
+          >
+            {Icons.focus}
+          </MacDockItem>
+
+          <span
+            className={dockDividerClass}
+            style={{ backgroundColor: isDark ? '#FFFFFF' : '#0F172A' }}
+          />
+
+          {/* File, Media Import & Export Controls */}
+          <MacDockItem
+            id="file-import"
+            onClick={() => mediaInputRef.current?.click()}
+            label="Import Image / PDF"
+            isDark={isDark}
+            iconColor={isDark ? '#38BDF8' : '#0284C7'}
+          >
+            {Icons.importMedia}
+          </MacDockItem>
+
+          <MacDockItem
+            id="file-open"
+            onClick={handleOpenBoardClick}
+            label="Open Board"
+            shortcut="Ctrl+O"
+            isDark={isDark}
+            iconColor={isDark ? '#FDBA74' : '#EA580C'}
+          >
+            {Icons.open}
+          </MacDockItem>
+
+          <MacDockItem
+            id="file-save"
+            onClick={handleSaveBoard}
+            label="Save Board (Overwrite)"
+            shortcut="Ctrl+S"
+            isDark={isDark}
+            iconColor={isDark ? '#4ADE80' : '#16A34A'}
+          >
+            {Icons.save}
+          </MacDockItem>
+
+          <MacDockItem
+            id="file-png"
+            onClick={handleExportPng}
+            label="Export PNG"
+            isDark={isDark}
+            iconColor={isDark ? '#F472B6' : '#DB2777'}
+          >
+            {Icons.exportPng}
+          </MacDockItem>
+
+          <MacDockItem
+            id="file-pdf"
+            onClick={handleExportPdf}
+            label="Export PDF"
+            isDark={isDark}
+            iconColor={isDark ? '#FB7185' : '#E11D48'}
+          >
+            {Icons.exportPdf}
+          </MacDockItem>
+        </MacDock>
+      )}
+
+      {/* Subtle Toast Feedback */}
+      {toast && (
+        <div
+          className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-40 px-3 py-1 rounded-full text-xs font-medium tracking-wide pointer-events-none ${
+            isDark
+              ? 'bg-neutral-900/90 text-white'
+              : 'bg-white/95 text-slate-900'
+          }`}
+          style={{
+            boxShadow: isDark
+              ? '0 4px 16px rgba(0,0,0,0.45)'
+              : '0 4px 16px rgba(15,23,42,0.14)',
+          }}
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
